@@ -1,0 +1,31 @@
+id: intro-re-pwn-fr
+name: "Intro to Reverse Engineering & Binary Exploitation (français)"
+type: public
+description: |
+  Traduction française du dojo communautaire [Intro to Reverse Engineering & Binary Exploitation](https://pwn.college/intro-re-pwn~5933fc84/).
+
+  Entraînement accessible aux débutants pour apprendre à lire des programmes Linux
+  et à comprendre des bogues mémoire simples. Aucune expérience préalable de la
+  rétro-ingénierie (reverse engineering) n'est nécessaire.
+
+  Les défis sont ceux du dojo d'origine, avec les mêmes programmes et les mêmes
+  flags : seuls les textes sont traduits. Les programmes des défis et les fichiers
+  placés dans `/challenge` restent en anglais.
+image: mwittner/enpm696-challenge:fall2026.2
+modules:
+  - id: c-warmup
+  - id: assembly
+  - id: tools
+  - id: reversing
+  - id: first-memory-bug
+    name: "Premier bogue mémoire (Your First Memory Bug), en anglais"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: first-memory-bug
+  - id: shellcode
+  - id: format-strings
+    name: "Chaînes de format (Format Strings), en anglais"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: format-strings
+  - id: defenses

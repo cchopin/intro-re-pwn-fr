@@ -1,0 +1,1613 @@
+name: "Bases de l'assembleur (Assembly Basics)"
+description: |
+  Apprendre à lire l'assembleur x86-64, c'est-à-dire les instructions qu'un
+  processeur exécute réellement. On suit la façon dont un programme déplace des
+  nombres entre les registres et la mémoire, les compare, boucle et appelle des
+  fonctions.
+
+  **Première rencontre avec l'assembleur ? Lire d'abord, dans l'ordre, les pages de leçon numérotées ci-dessous.**
+  Elles partent de zéro et expliquent tout ce dont ces défis ont besoin, avec un
+  exemple détaillé sur un petit programme d'entraînement (qui ne fait pas partie
+  des défis).
+
+  Ordre conseillé pour les défis : registers, arithmetic, endianness, conditionals,
+  loops, stack-frame, calling-convention. Chaque défi existe en plusieurs
+  versions, avec des nombres différents. La copie à résoudre est celle qui se
+  trouve dans `/challenge` : il ne faut donc pas se fier aux nombres de la copie
+  de quelqu'un d'autre.
+
+challenges:
+  - id: registers
+    name: "Registres (Registers)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: assembly
+      challenge: registers
+  - id: arithmetic
+    name: "Arithmétique (Arithmetic)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: assembly
+      challenge: arithmetic
+  - id: endianness
+    name: "Boutisme (Endianness)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: assembly
+      challenge: endianness
+  - id: conditionals
+    name: "Conditions (Conditionals)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: assembly
+      challenge: conditionals
+  - id: loops
+    name: "Boucles (Loops)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: assembly
+      challenge: loops
+  - id: stack-frame
+    name: "Cadres de pile (Stack Frames)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: assembly
+      challenge: stack-frame
+  - id: calling-convention
+    name: "Conventions d'appel (Calling Conventions)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: assembly
+      challenge: calling-convention
+resources:
+  - name: "1. Commencer ici : qu'est-ce que l'assembleur (Start here: what assembly is)"
+    type: markdown
+    content: |
+      ## De quoi parle ce module
+
+      Un processeur ne comprend ni le C, ni Python, ni aucun des langages
+      qu'écrivent les humains. Il exécute du **code machine** : une longue liste
+      de petites commandes numériques appelées **instructions**, par exemple
+      « additionner ces deux nombres » ou « sauter à cette adresse ».
+      L'**assembleur** (assembly), ce sont ces mêmes instructions écrites sous
+      forme de mots courts, pour qu'une personne puisse les lire. Un
+      **compilateur** (comme `gcc`) transforme le C en code machine. Un
+      **désassembleur** (comme `objdump`) retransforme le code machine en
+      assembleur.
+
+      Quand on fait la rétro-ingénierie (reverse engineering) d'un programme, on
+      ne dispose en général que du fichier compilé, jamais du code source :
+      c'est donc de l'assembleur qu'on lit. Quand on exploite un bogue, il faut
+      savoir où les données se trouvent en mémoire et ce que le processeur va
+      faire ensuite, et ces deux choses sont écrites en assembleur. Ce module
+      apprend à le lire.
+
+      Les pages de leçon se suivent. Il faut les lire avant les défis, et y
+      revenir pendant le travail :
+
+      | Page | Sujet |
+      |---|---|
+      | 1 | Ce qu'est l'assembleur, comment lire une instruction, l'hexadécimal |
+      | 2 | Les registres |
+      | 3 | Les instructions essentielles |
+      | 4 | Indicateurs et sauts conditionnels (signé ou non signé) |
+      | 5 | La pile et les cadres de pile |
+      | 6 | La convention d'appel (comment les fonctions reçoivent leurs arguments) |
+      | 7 | L'ordre des octets (petit-boutisme) |
+      | 8 | Les boucles |
+      | 9 | Exemple détaillé : un programme, du C à objdump puis à gdb |
+      | 10 | Comment lire les sorties d'objdump et de gdb |
+      | 11 | Glossaire |
+      | 12 | Erreurs courantes |
+      | 13 | Et ensuite, et un aide-mémoire d'une page |
+
+      ## Le programme d'entraînement utilisé dans ces pages
+
+      Toutes les sorties reproduites dans ces pages sont réelles. Elles
+      proviennent de ce petit programme, qui ne fait **pas** partie des défis.
+      Il a été compilé et exécuté dans le même environnement que les défis.
+
+      ```c
+      #include <stdio.h>
+
+      /* Straight-line math: two arguments, one local, one return value. */
+      int mix(int a, int b) {
+          int t = a * b;
+          t = t + 100;
+          return t - a;
+      }
+
+      /* A loop: add up the numbers 1..n. */
+      int sum_to(int n) {
+          int total = 0;
+          for (int i = 1; i <= n; i++) {
+              total += i;
+          }
+          return total;
+      }
+
+      /* A pointer argument: change the caller's variable. */
+      void bump(int *p) {
+          *p = *p + 1;
+      }
+
+      int main(void) {
+          long big = 0x1122334455667788;
+          int m = mix(5, 7);
+          int s = sum_to(4);
+          bump(&s);
+          printf("%d %d %lx\n", m, s, big);
+          return 0;
+      }
+      ```
+
+      Il affiche `130 11 1122334455667788`. On peut construire le même programme
+      dans l'espace de travail du dojo : l'enregistrer sous le nom `toy.c` puis
+      lancer `gcc -O0 -fno-stack-protector -no-pie -fno-pie -o toy toy.c`.
+
+      ## Une ligne de C devient quelques instructions
+
+      Voici `mix` à côté de l'assembleur que `gcc` a produit pour elle. Le texte
+      qui suit chaque `;` est un commentaire ajouté pour la lecture ; objdump ne
+      l'affiche pas.
+
+      ```
+      C                    assembly
+      -------------------  ------------------------------------------------------
+      int t = a * b;       mov  eax,DWORD PTR [rbp-0x14]   ; eax = a
+                           imul eax,DWORD PTR [rbp-0x18]   ; eax = eax * b
+                           mov  DWORD PTR [rbp-0x4],eax    ; t = eax
+      t = t + 100;         add  DWORD PTR [rbp-0x4],0x64   ; t = t + 100   (0x64 is 100)
+      return t - a;        mov  eax,DWORD PTR [rbp-0x4]    ; eax = t
+                           sub  eax,DWORD PTR [rbp-0x14]   ; eax = eax - a (the answer)
+      ```
+
+      Trois choses à remarquer :
+
+      - **Les noms de variables ont disparu.** `a`, `b` et `t` sont devenus des
+        emplacements en mémoire : `[rbp-0x14]`, `[rbp-0x18]` et `[rbp-0x4]`.
+        Lire de l'assembleur consiste surtout à retrouver quel emplacement
+        contient quelle variable. La page 5 explique `rbp`.
+      - **Les nombres sont en hexadécimal.** `100` s'écrit `0x64`.
+      - **Le processeur travaille avec des registres.** `eax` est un registre,
+        un petit emplacement de stockage à l'intérieur du processeur (page 2).
+        La plupart des instructions ne peuvent accéder à la mémoire que par un
+        seul opérande au plus : les valeurs transitent donc par des registres.
+
+      ## Comment lire une instruction
+
+      ```
+      mov    DWORD PTR [rbp-0x4],eax
+      ^^^    ^^^^^^^^^^^^^^^^^^^ ^^^
+       |            |             +-- source: where the value comes from
+       |            +---------------- destination: what gets changed
+       +----------------------------- mnemonic: the instruction's name
+      ```
+
+      Ce module utilise la **syntaxe Intel** : la destination vient en premier,
+      comme dans une affectation en C. `mov eax, 5` signifie `eax = 5`.
+      `add eax, ebx` signifie `eax = eax + ebx`. On la demande à `objdump` avec
+      `-M intel`.
+
+      Un **opérande** (l'un des éléments qui suivent le mnémonique) appartient à
+      l'une de ces trois catégories :
+
+      | Catégorie | Exemple | Signification |
+      |---|---|---|
+      | registre | `eax` | la valeur contenue dans le registre `eax` |
+      | immédiat | `0x64` | le nombre lui-même, écrit dans l'instruction |
+      | mémoire | `DWORD PTR [rbp-0x4]` | la valeur stockée en mémoire à l'adresse `rbp - 4` |
+
+      Les crochets signifient « aller à cette adresse en mémoire ». Le mot placé
+      devant indique combien d'octets y lire ou y écrire :
+
+      | Mot de taille | Octets | Bits | Type C habituel |
+      |---|---|---|---|
+      | `BYTE PTR` | 1 | 8 | `char` |
+      | `WORD PTR` | 2 | 16 | `short` |
+      | `DWORD PTR` | 4 | 32 | `int`, `unsigned int` |
+      | `QWORD PTR` | 8 | 64 | `long`, tout pointeur |
+
+      La **syntaxe AT&T** est l'autre style courant. Elle inverse les opérandes
+      et ajoute les signes `%` et `$`. Si la sortie d'`objdump` ressemble à la
+      seconde ligne ci-dessous, c'est que `-M intel` a été oublié :
+
+      ```
+      Intel:  mov    DWORD PTR [rbp-0x14],edi
+      AT&T:   mov    %edi,-0x14(%rbp)
+      ```
+
+      ## L'hexadécimal en une minute
+
+      L'**hexadécimal** (base 16, souvent abrégé « hex ») utilise les chiffres
+      `0-9` puis `a-f` pour les valeurs 10 à 15. Un `0x` placé devant signale un
+      nombre hexadécimal. Un chiffre hexadécimal représente exactement 4 bits :
+      deux chiffres hexadécimaux représentent donc exactement un **octet**
+      (byte, 8 bits). C'est pour cela que les programmeurs et les outils
+      utilisent l'hexadécimal pour la mémoire : `0x1122`, ce sont les deux
+      octets `11` et `22`.
+
+      Python fait la conversion :
+
+      ```
+      $ python3
+      >>> hex(100)
+      '0x64'
+      >>> 0x64
+      100
+      >>> hex(0xff & 0x0f)
+      '0xf'
+      ```
+
+      **Nombres négatifs.** Un registre de 32 bits contient un motif de 32 bits
+      et rien d'autre. Le même motif `0xffffffff` vaut 4294967295 si on le
+      traite comme **non signé** (unsigned, jamais négatif) et -1 si on le
+      traite comme **signé** (signed ; cette façon de stocker les nombres
+      négatifs s'appelle le **complément à deux**, two's complement). Le
+      processeur ne retient pas laquelle des deux lectures était voulue. C'est
+      l'instruction qui utilise la valeur qui décide. La page 4 montre pourquoi
+      c'est important.
+
+      **Retour à zéro (wrap-around).** Un registre de 32 bits ne garde que les
+      32 bits de poids faible d'un résultat. `0xffffffff + 1` donne `0`, comme
+      un compteur kilométrique qui repasse à zéro. Pour reproduire cela en
+      Python, on garde les 32 bits de poids faible avec `& 0xffffffff`.
+
+      ## Pourquoi `-O0`
+
+      Les défis de ce module ont été compilés avec `-O0` (aucune optimisation).
+      Chaque instruction C devient alors son propre petit groupe d'instructions,
+      et chaque variable locale vit en mémoire, sur la pile (stack). Le code
+      optimisé (`-O2`) garde les valeurs dans des registres et réordonne le
+      travail, ce qui est beaucoup plus difficile à lire. On le rencontrera
+      plus tard, pas dans ce module.
+
+  - name: "2. Registres (Registers)"
+    type: markdown
+    content: |
+      Un **registre** (register) est un emplacement de stockage minuscule et
+      très rapide, situé à l'intérieur du processeur. x86-64 possède 16
+      registres généraux. Chacun contient 64 bits (8 octets).
+
+      ## Un registre, plusieurs noms
+
+      On peut utiliser le registre entier ou seulement sa partie basse. Chaque
+      partie a son propre nom. Pour `rax` :
+
+      ```
+      bit:         63                             32 31             16 15      8 7       0
+                  +---------------------------------+-----------------+---------+---------+
+      rax         |                         all 64 bits (8 bytes)                         |
+                  +---------------------------------+-----------------+---------+---------+
+      eax                                           |        low 32 bits (4 bytes)        |
+                                                    +-----------------+---------+---------+
+      ax                                                              |    low 16 bits    |
+                                                                      +---------+---------+
+      ah / al                                                         |   ah    |   al    |
+                                                                      +---------+---------+
+      ```
+
+      - `rax` désigne les 8 octets. Le `r` vient de « register », pour les
+        registres de 64 bits.
+      - `eax` désigne les 4 octets de poids faible (le `e` signifie
+        « extended », un nom hérité des anciens processeurs 32 bits).
+      - `ax` désigne les 2 octets de poids faible.
+      - `al` désigne l'octet de poids le plus faible (« low »). `ah` est l'octet
+        juste au-dessus (« high »).
+
+      Un `int` occupe 4 octets : le code qui manipule des `int` utilise donc les
+      noms en `e` (`eax`, `edi`). Les pointeurs et les `long` occupent 8 octets
+      et utilisent donc les noms en `r` (`rax`, `rdi`). Le même registre peut
+      apparaître sous des noms différents à quelques lignes d'écart. `eax` et
+      `rax` ne sont **pas** des registres différents.
+
+      ## Les seize registres
+
+      | 64 bits | 32 bits | 16 bits | 8 bits | Rôle habituel dans le code compilé |
+      |---|---|---|---|---|
+      | `rax` | `eax` | `ax` | `al` | valeur de retour ; calculs intermédiaires |
+      | `rbx` | `ebx` | `bx` | `bl` | usage général |
+      | `rcx` | `ecx` | `cx` | `cl` | 4e argument |
+      | `rdx` | `edx` | `dx` | `dl` | 3e argument |
+      | `rsi` | `esi` | `si` | `sil` | 2e argument |
+      | `rdi` | `edi` | `di` | `dil` | 1er argument |
+      | `rbp` | `ebp` | `bp` | `bpl` | **pointeur de base** (base pointer) : repère le cadre de pile de la fonction en cours |
+      | `rsp` | `esp` | `sp` | `spl` | **pointeur de pile** (stack pointer) : le sommet de la pile |
+      | `r8` | `r8d` | `r8w` | `r8b` | 5e argument |
+      | `r9` | `r9d` | `r9w` | `r9b` | 6e argument |
+      | `r10` à `r15` | `r10d` ... | `r10w` ... | `r10b` ... | usage général |
+
+      `ah`, `bh`, `ch` et `dh` n'existent que pour les quatre premiers. Les
+      rôles d'arguments viennent de la convention d'appel (page 6).
+
+      Deux autres registres comptent, même s'ils n'apparaissent jamais comme
+      opérandes :
+
+      - **`rip`**, le **pointeur d'instruction** (instruction pointer), contient
+        l'adresse de la prochaine instruction à exécuter. Un saut ou un appel
+        fonctionne en modifiant `rip`.
+      - **`rflags`** (affiché `eflags` dans gdb) contient des **indicateurs**
+        (flags) d'un seul bit, qui enregistrent des faits sur le dernier
+        résultat, par exemple « il valait zéro ». Voir la page 4.
+
+      ## Ce qu'écrire dans un nom plus petit fait au reste : un vrai test
+
+      C'est la seule règle sur les noms de registres qui surprend tout le monde.
+      Ces quatre instructions ont été exécutées une par une, et `rax` a été
+      affiché dans gdb après chacune (`p/x $rax`) :
+
+      ```
+      instruction                    rax afterwards (real gdb output)
+      ---------------------------    --------------------------------
+      mov rax, 0x1122334455667788    $1 = 0x1122334455667788
+      mov al, 0xff                   $2 = 0x11223344556677ff
+      mov ax, 0xbeef                 $3 = 0x112233445566beef
+      mov eax, 0x1                   $4 = 0x1
+      ```
+
+      - Écrire dans `al` ou `ax` ne modifie que ces octets. Le reste est
+        conservé.
+      - **Écrire dans un nom de 32 bits (`eax`) met à zéro les 4 octets de poids fort de `rax`.**
+        C'est pour cela que `mov eax, 0x1` a laissé `rax` égal à `1`, et non à
+        `0x1122334400000001`.
+
+      On voit souvent `mov eax, 0x0` avant un appel, ainsi que `xor eax, eax`
+      (une façon courte de mettre `eax`, et donc tout `rax`, à zéro).
+
+  - name: "3. Les instructions essentielles (The core instructions)"
+    type: markdown
+    content: |
+      Une vingtaine d'instructions couvrent presque tout ce module. Chaque
+      exemple du tableau ci-dessous a réellement été exécuté, et le résultat
+      vérifié dans gdb. `eax: 5 -> 8` se lit « eax contenait 5 avant et 8
+      après ».
+
+      ## Déplacer des données
+
+      | Instruction | Exemple | Ce qui se passe |
+      |---|---|---|
+      | `mov` | `mov eax, 5` | `eax = 5` |
+      | `mov` (chargement) | `mov eax, DWORD PTR [rbp-0x14]` | lit 4 octets en mémoire à `rbp-0x14` et les place dans `eax` |
+      | `mov` (stockage) | `mov DWORD PTR [rbp-0x4], eax` | écrit `eax` dans les 4 octets situés à `rbp-0x4` |
+      | `movabs` | `movabs rax, 0x1122334455667788` | un `mov` avec un nombre complet de 8 octets (c'est le nom que lui donne objdump) |
+      | `lea` | `lea rdx, [rax+rax*2+1]` | `rax` = 12, donc `rdx` = 12 + 24 + 1 = 37. **Calcule** l'adresse entre crochets et stocke ce nombre. Ne lit pas la mémoire. |
+      | `push` | `push rdx` | `rsp` diminue de 8, puis `rdx` est écrit à `[rsp]` |
+      | `pop` | `pop rbx` | `rbx` = les 8 octets situés à `[rsp]`, puis `rsp` augmente de 8. Après le `push rdx` ci-dessus, `rbx` = 37 |
+      | `movzx` / `movsxd` | `movsxd rdx, edx` | copie une petite valeur dans un registre plus grand, en remplissant le haut avec des zéros (`zx`) ou avec des copies du bit de signe (`sx`, les nombres négatifs restent négatifs) |
+
+      `mov` ne fait jamais de calcul et ne modifie jamais les indicateurs. Il
+      est impossible de faire un `mov` directement de mémoire à mémoire : la
+      valeur passe par un registre.
+
+      ## Calculs
+
+      | Instruction | Exemple | Ce qui se passe |
+      |---|---|---|
+      | `add` | `add eax, 3` | `eax: 5 -> 8` |
+      | `sub` | `sub eax, 2` | `eax: 8 -> 6` |
+      | `imul` (3 opérandes) | `imul eax, eax, 7` | `eax = eax * 7`, donc `eax: 6 -> 42` |
+      | `imul` (2 opérandes) | `imul eax, DWORD PTR [rbp-0x18]` | `eax = eax * (value in memory)` |
+      | `shl` | `shl eax, 4` | décale les bits de 4 positions vers la gauche = multiplie par 2^4 = 16. `eax: 3 -> 0x30` (48) |
+      | `shr` | `shr eax, 2` | décale les bits de 2 positions vers la droite = divise par 4, en abandonnant le reste. `eax: 48 -> 12` |
+
+      **Le compilateur n'utilise pas toujours `imul`.** Même avec `-O0`, `gcc`
+      peut écrire une multiplication par une petite constante sous forme
+      d'additions et de décalages. Sortie réelle pour deux fonctions d'une
+      ligne :
+
+      ```
+      int times3(int a)   { return a * 3; }
+      int times100(int a) { return a * 100; }
+      ```
+
+      ```
+      <times3>:                                  <times100>:
+      mov    edx,DWORD PTR [rbp-0x4]  ; edx = a   mov    eax,DWORD PTR [rbp-0x4]  ; eax = a
+      mov    eax,edx                  ; eax = a   imul   eax,eax,0x64             ; eax = a * 100
+      add    eax,eax                  ; eax = 2a
+      add    eax,edx                  ; eax = 3a
+      ```
+
+      Face à une courte suite de `add`, `sub` ou `shl` portant sur une même
+      valeur, il faut retrouver par combien elle multiplie.
+
+      ## Opérations sur les bits
+
+      Ces opérations agissent sur chaque bit séparément. Pour le voir, écrire
+      les nombres en binaire :
+
+      ```
+             0xf0 = 1111 0000                0x30 = 0011 0000              0x35 = 0011 0101
+      and    0x3c = 0011 1100       or       0x05 = 0000 0101      xor     0xff = 1111 1111
+             ----------------                ----------------              ----------------
+             0x30 = 0011 0000                0x35 = 0011 0101              0xca = 1100 1010
+             (1 where BOTH are 1)            (1 where EITHER is 1)         (1 where they DIFFER)
+      ```
+
+      | Instruction | Exemple | Ce qui se passe |
+      |---|---|---|
+      | `and` | `and eax, 0x3c` | `eax: 0xf0 -> 0x30`. Ne garde que les bits qui valent 1 dans le masque. `and eax, 0x3` garde les 2 bits de poids faible, c'est-à-dire le reste de la division par 4. |
+      | `or` | `or eax, 0x5` | `eax: 0x30 -> 0x35`. Met des bits à 1. |
+      | `xor` | `xor eax, 0xff` | `eax: 0x35 -> 0xca`. Inverse les bits qui valent 1 dans le masque. Appliquer deux fois le même `xor` redonne la valeur de départ. |
+      | `xor` (avec soi-même) | `xor ecx, ecx` | `ecx = 0`. Toute valeur combinée par xor avec elle-même donne 0. Une façon courante de mettre un registre à zéro. |
+
+      ## Comparer et sauter
+
+      | Instruction | Exemple | Ce qui se passe |
+      |---|---|---|
+      | `cmp` | `cmp eax, 5` | calcule `eax - 5`, jette le résultat et ne garde que les **indicateurs** (page 4) |
+      | `test` | `test eax, eax` | calcule `eax AND eax` et ne garde que les indicateurs. `test eax, eax` pose la question « eax vaut-il zéro ? » |
+      | `jmp` | `jmp 40117f <sum_to+0x25>` | continue toujours à cette adresse |
+      | `je`, `jl`, `ja`, ... | `jle 401175 <sum_to+0x1b>` | **saut conditionnel** (`jcc` en abrégé) : ne saute que si les indicateurs le disent, sinon l'exécution passe à la ligne suivante |
+      | `call` | `call 401136 <mix>` | empile l'adresse de l'instruction suivante (l'**adresse de retour**, return address), puis saute à la fonction |
+      | `ret` | `ret` | dépile l'adresse de retour et y saute |
+
+      ## D'autres instructions que l'on croise et que l'on peut presque toujours ignorer
+
+      - `endbr64` : un marqueur placé au début de chaque fonction pour une
+        protection matérielle. Il ne fait rien qu'il faille suivre.
+      - `nop` : « no operation ». Ne fait rien.
+      - `leave` : équivaut à `mov rsp, rbp` puis `pop rbp`. Cette instruction
+        démonte un cadre de pile juste avant `ret` (page 5).
+
+      ## Les opérandes mémoire en détail
+
+      La partie entre crochets peut comporter jusqu'à quatre éléments
+      additionnés :
+
+      ```
+      [ base  +  index * scale  +  displacement ]
+        rbp      rax     1,2,4,8    a fixed number
+
+      [rbp-0x14]           base rbp, displacement -0x14          (a local variable)
+      [rax]                base rax                              (follow a pointer)
+      [rax+rdx*4]          base rax, index rdx, scale 4           (element rdx of an int array)
+      [rip+0x2d41]         relative to the current instruction    (a global variable)
+      ```
+
+      ## `lea` ou `mov` : adresse ou valeur
+
+      Les deux se ressemblent : il faut donc comparer deux lignes du programme
+      d'entraînement :
+
+      ```
+      lea    rax,[rbp-0x10]           ; rax = rbp - 0x10, the ADDRESS of s   (this is &s)
+      mov    edx,DWORD PTR [rbp-0x10] ; edx = the VALUE stored there          (this is s)
+      ```
+
+      `lea` (« load effective address ») est la forme que prend le `&` du C.
+      Avant un appel à `scanf`, `lea` indique quelle variable `scanf` va
+      remplir.
+
+  - name: "4. Indicateurs et sauts conditionnels (Flags and conditional jumps)"
+    type: markdown
+    content: |
+      Un `if` en C devient un `cmp` (ou un `test`) suivi d'un **saut
+      conditionnel**. Les deux sont reliés par les **indicateurs** (flags) :
+      des bits isolés du registre `rflags`, que le `cmp` positionne et que le
+      saut lit.
+
+      ## Les quatre indicateurs qui comptent
+
+      `cmp a, b` calcule `a - b` et positionne :
+
+      | Indicateur | Nom | Mis à 1 quand |
+      |---|---|---|
+      | `ZF` | indicateur de zéro (zero flag) | le résultat vaut 0, donc `a == b` |
+      | `SF` | indicateur de signe (sign flag) | le bit de poids fort du résultat vaut 1 (il a l'air négatif) |
+      | `CF` | indicateur de retenue (carry flag) | la soustraction a eu besoin d'une retenue, donc `a < b` en **non signé** |
+      | `OF` | indicateur de débordement (overflow flag) | le résultat **signé** ne tenait pas (il est reparti de l'autre bout) |
+
+      Dans gdb, `p $eflags` donne le nom des indicateurs qui valent 1. Voici ce
+      que la commande a affiché après chacune de ces séquences (sortie réelle) :
+
+      | Instructions | Affichage de `p $eflags` | Signification |
+      |---|---|---|
+      | `mov eax, 3` puis `cmp eax, 5` | `[ CF AF SF IF ]` | 3 - 5 a eu besoin d'une retenue (`CF`) et est négatif (`SF`) |
+      | `test eax, eax` avec `eax` = 3 | `[ PF IF ]` | pas de `ZF`, donc `eax` ne vaut pas zéro |
+
+      On peut ignorer `AF`, `PF` et `IF` : ici, le code compilé ne les utilise
+      jamais.
+
+      ## Les sauts
+
+      Il existe deux familles, et **celle que choisit le compilateur dépend du caractère signé ou non signé de la variable C** :
+
+      | Condition en C | signé (`int`) | non signé (`unsigned int`, pointeurs) |
+      |---|---|---|
+      | `a == b` | `je` (jump if equal : saut si égal) | `je` |
+      | `a != b` | `jne` (jump if not equal : saut si différent) | `jne` |
+      | `a < b` | `jl` (less : inférieur) | `jb` (below : au-dessous) |
+      | `a <= b` | `jle` (less or equal : inférieur ou égal) | `jbe` (below or equal : au-dessous ou égal) |
+      | `a > b` | `jg` (greater : supérieur) | `ja` (above : au-dessus) |
+      | `a >= b` | `jge` (greater or equal : supérieur ou égal) | `jae` (above or equal : au-dessus ou égal) |
+
+      Moyen mnémotechnique : **less / greater = signé**, **below / above = non signé**.
+      On rencontre aussi `jz` (identique à `je`) et `jnz` (identique à `jne`).
+      Un `n` après le `j` signifie « not » (la négation).
+
+      ## Pourquoi signé et non signé donnent des réponses différentes
+
+      Les instructions `mov eax, -1` puis `cmp eax, 1` ont été exécutées.
+      `p $eflags` a affiché `[ SF IF ]` : `SF` vaut 1, tandis que `CF`, `OF` et
+      `ZF` valent 0.
+
+      Les bits contenus dans `eax` sont `0xffffffff`.
+
+      - Lu comme un nombre **signé**, cela vaut -1, et -1 < 1 : `jl` **saute**
+        donc. (`jl` saute quand `SF` et `OF` diffèrent : ici 1 et 0.)
+      - Lu comme un nombre **non signé**, cela vaut 4294967295, qui est
+        au-dessus de 1 : `ja` **saute** donc, et `jb` ne saute pas. (`ja` saute
+        quand `CF` et `ZF` valent tous les deux 0 ; `jb` saute quand `CF`
+        vaut 1.)
+
+      Mêmes bits, même `cmp`, réponses opposées. C'est le saut qui décide
+      comment lire le nombre. Pour trouver quelle entrée une vérification
+      attend, regarder d'abord à quelle famille appartient le saut.
+
+      ## Le compilateur inverse souvent la condition
+
+      Voici le même `if` appliqué à un nombre signé puis à un nombre non signé,
+      compilé avec `-O0` (sortie réelle d'objdump ; la colonne de gauche est
+      l'adresse) :
+
+      ```c
+      int small_signed(int x)            { if (x < 10) return 1; return 0; }
+      int small_unsigned(unsigned int x) { if (x < 10) return 1; return 0; }
+      ```
+
+      ```
+      <small_signed>:
+         8:  mov    DWORD PTR [rbp-0x4],edi
+         b:  cmp    DWORD PTR [rbp-0x4],0x9
+         f:  jg     18 <small_signed+0x18>     ; if x > 9, skip the "then" part
+        11:  mov    eax,0x1                    ; then: return 1
+        16:  jmp    1d <small_signed+0x1d>
+        18:  mov    eax,0x0                    ; else: return 0
+        1d:  pop    rbp
+
+      <small_unsigned>:
+        2a:  cmp    DWORD PTR [rbp-0x4],0x9
+        2e:  ja     37 <small_unsigned+0x18>   ; same shape, but "above" instead of "greater"
+      ```
+
+      Deux enseignements en cinq lignes :
+
+      1. Le C disait `x < 10`. L'assembleur dit « sauter **ailleurs** si
+         `x > 9` ». Le compilateur écrit le saut qui **contourne** le corps du
+         `if` : la condition en assembleur est donc l'inverse de celle du C.
+         Lire chaque saut conditionnel comme la question « quand quitte-t-on ce
+         chemin ? »
+      2. `x < 10` et `x <= 9` sont le même test pour des nombres entiers, et le
+         compilateur a choisi la constante `9`. Se tromper d'une unité sur les
+         valeurs limites est l'erreur la plus fréquente sur ce genre de
+         vérification. Tester les valeurs limites en lançant le programme.
+
+      ## Un exemple de lecture détaillé
+
+      ```
+      cmp    eax,0x50
+      jbe    <fail>
+      ```
+
+      « Comparer `eax` à 0x50 (80). Si `eax` est au-dessous de 80 ou égal à 80,
+      en le lisant comme non signé, aller à `fail`. » Pour passer cette ligne,
+      il faut donc `eax > 80`, c'est-à-dire au moins 81.
+
+  - name: "5. La pile et les cadres de pile (The stack and stack frames)"
+    type: markdown
+    content: |
+      ## La pile
+
+      La **pile** (stack) est une région de la mémoire que chaque fonction
+      utilise pour ses variables locales et pour retenir où revenir. Elle
+      fonctionne comme une pile d'assiettes : on ajoute (**push**, empiler) au
+      sommet et on retire (**pop**, dépiler) du sommet.
+
+      Deux faits déroutent tout le monde au début :
+
+      1. **La pile grandit vers les adresses basses.** « Le sommet » de la pile
+         est son adresse la plus basse. Empiler fait diminuer `rsp`.
+      2. **`rsp` pointe toujours sur l'élément du sommet** (le dernier empilé).
+
+      ```
+      before push rdx          after push rdx (rsp went down by 8)
+
+      higher addresses         higher addresses
+      +--------------+         +--------------+
+      |  older data  |         |  older data  |
+      +--------------+         +--------------+
+      |  older data  | <- rsp  |  older data  |
+      +--------------+         +--------------+
+      |  (free)      |         |  value of rdx| <- rsp
+      +--------------+         +--------------+
+      lower addresses          lower addresses
+      ```
+
+      `pop` fait l'inverse : lire 8 octets à `rsp`, puis ajouter 8 à `rsp`.
+
+      ## `call` et `ret`
+
+      `call mix` fait deux choses : empiler l'adresse de l'instruction qui suit
+      immédiatement le `call` (l'**adresse de retour**), puis sauter à `mix`.
+      `ret` dépile cette adresse pour la remettre dans `rip` : le programme
+      reprend donc là où il s'était arrêté.
+
+      Le programme d'entraînement a été arrêté sur la toute première
+      instruction de `mix`, puis le sommet de la pile a été examiné (sortie
+      réelle de gdb) :
+
+      ```
+      (gdb) x/gx $rsp
+      0x7fffffffebc8: 0x00000000004011d3
+      ```
+
+      `0x4011d3` est exactement l'adresse de la ligne qui suit `call mix` dans
+      `main` :
+
+      ```
+        4011ce:       e8 63 ff ff ff          call   401136 <mix>
+        4011d3:       89 45 f4                mov    DWORD PTR [rbp-0xc],eax
+      ```
+
+      Si quelque chose écrase cette adresse de retour sauvegardée, `ret` saute
+      là où l'attaquant le souhaite. C'est le cœur des buffer overflows sur la
+      pile, abordés dans un module ultérieur.
+
+      ## Les cadres de pile
+
+      Un **cadre de pile** (stack frame) est la partie de la pile qui appartient
+      à une fonction en cours d'exécution. Chaque fonction met en place son
+      cadre avec les trois mêmes lignes au début (le **prologue**) :
+
+      ```
+      push   rbp          ; save the caller's rbp on the stack
+      mov    rbp,rsp      ; rbp now marks this function's frame
+      sub    rsp,0x10     ; reserve 0x10 bytes below it for local variables
+      ```
+
+      et le démonte à la fin (l'**épilogue**) :
+
+      ```
+      leave               ; rsp = rbp, then pop rbp  (restores the caller's rbp)
+      ret                 ; pop the return address and go back
+      ```
+
+      (`mix` n'a pas de `sub rsp` et se termine par `pop rbp` au lieu de
+      `leave`. Les fonctions qui n'en appellent aucune autre ont le droit
+      d'utiliser l'espace situé juste sous `rsp` sans le réserver. On appelle
+      cet espace la **zone rouge** (red zone). `main` appelle d'autres
+      fonctions et réserve donc son espace.)
+
+      Pendant l'exécution de la fonction, `rbp` ne bouge pas : le compilateur
+      désigne donc chaque variable locale par sa distance à `rbp` :
+      `[rbp-0x4]`, `[rbp-0x14]`, et ainsi de suite.
+      **`[rbp-0x14]` signifie « la mémoire située 0x14 (20) octets sous l'adresse contenue dans `rbp` ».**
+
+      ## Les cadres réels de `main` et de `mix`
+
+      Ces adresses et ces valeurs proviennent d'exécutions du programme
+      d'entraînement dans gdb (gdb désactive la randomisation des adresses, qui
+      étaient donc identiques à chaque fois), arrêtées à l'intérieur de `mix`
+      après le stockage de ses arguments. Les adresses peuvent différer d'une
+      machine à l'autre ; la disposition, elle, ne change pas.
+
+      ```
+      address           value                      what it is
+                                                   higher addresses
+                        ...
+      0x7fffffffebe8    0x00007ffff7dd01ca         main's return address (into the C library)
+      0x7fffffffebe0    0x00007fffffffec80         rbp saved by main's prologue   <- main's rbp
+      0x7fffffffebd8    0x1122334455667788         big    = main's [rbp-0x8]   (8 bytes)
+      0x7fffffffebd4    (not set yet)              m      = main's [rbp-0xc]   (4 bytes)
+      0x7fffffffebd0    (not set yet)              s      = main's [rbp-0x10]  (4 bytes)
+      ------------------------------------------------------- main's frame ends here
+      0x7fffffffebc8    0x00000000004011d3         return address pushed by "call mix"
+      0x7fffffffebc0    0x00007fffffffebe0         main's rbp, saved by mix   <- mix's rbp (and rsp)
+      0x7fffffffebbc    (set a few steps later)    t = mix's [rbp-0x4]
+                        ...
+      0x7fffffffebac    5                          a = mix's [rbp-0x14]
+      0x7fffffffeba8    7                          b = mix's [rbp-0x18]
+                                                   lower addresses
+      ```
+
+      Le schéma se lit de haut en bas, dans l'ordre où les choses se sont
+      produites : `main` a mis en place son cadre, `call mix` a empilé l'adresse
+      de retour, `mix` a empilé le `rbp` de `main` et a placé son propre `rbp`
+      à cet endroit, puis a stocké ses arguments et sa variable locale
+      en dessous.
+
+      À l'intérieur de toute fonction compilée de cette façon :
+
+      | Emplacement | Contenu |
+      |---|---|
+      | `[rbp+0x8]` | l'adresse de retour |
+      | `[rbp]` | le `rbp` sauvegardé de l'appelant |
+      | `[rbp-something]` | les variables locales de cette fonction et les copies de ses arguments |
+
+      ## Les tableaux sur la pile
+
+      Un tableau est stocké d'un seul bloc. **L'élément 0 a l'adresse la plus basse**,
+      et chaque élément suivant se trouve plus haut. Dans un tableau d'`int`,
+      chaque élément occupe 4 octets : l'élément `n` se trouve donc `4*n`
+      octets au-dessus de l'élément 0. Supposons que le `int v[4]` d'une
+      fonction commence à `[rbp-0x50]` (exemple inventé, qui ne vient pas d'un
+      défi) :
+
+      ```
+      [rbp-0x44]   v[3]    = start + 3*4      higher addresses
+      [rbp-0x48]   v[2]    = start + 2*4
+      [rbp-0x4c]   v[1]    = start + 1*4
+      [rbp-0x50]   v[0]    = start            lower addresses
+      ```
+
+      Pour savoir à quel élément correspond un emplacement, prendre sa distance
+      à `v[0]` et la diviser par 4. Pour `[rbp-0x48]` : 0x50 - 0x48 = 8 octets,
+      et 8 / 4 = élément 2 (en comptant à partir de 0). Pour indexer un tableau,
+      le code compilé fait souvent `movsxd rdx, edx` (étendre l'indice à
+      64 bits), `shl rdx, 0x2` (multiplier par 4) et `add rax, rdx` (ajouter à
+      l'adresse de début).
+
+  - name: "6. Convention d'appel : comment les fonctions reçoivent leurs arguments (The calling convention: how functions get arguments)"
+    type: markdown
+    content: |
+      L'appelant et la fonction qu'il appelle doivent s'accorder sur l'endroit
+      où vont les arguments. Sous Linux 64 bits, cet accord est la
+      **convention d'appel System V** (calling convention) :
+
+      | Argument | 1er | 2e | 3e | 4e | 5e | 6e | Valeur de retour |
+      |---|---|---|---|---|---|---|---|
+      | Registre 64 bits | `rdi` | `rsi` | `rdx` | `rcx` | `r8` | `r9` | `rax` |
+      | Nom 32 bits (pour les `int`) | `edi` | `esi` | `edx` | `ecx` | `r8d` | `r9d` | `eax` |
+
+      Un moyen mnémotechnique, en anglais : **« Diane's silk dress costs 89 dollars »** :
+      `di`, `si`, `dx`, `cx`, `8`, `9`. Le septième argument et les suivants
+      vont sur la pile ; ce ne sera pas nécessaire ici.
+
+      ## Côté appelant : du code réel tiré de `main`
+
+      ```
+        4011c4:  mov    esi,0x7          ; 2nd argument b = 7
+        4011c9:  mov    edi,0x5          ; 1st argument a = 5
+        4011ce:  call   401136 <mix>     ; mix(5, 7)
+        4011d3:  mov    DWORD PTR [rbp-0xc],eax   ; m = the return value
+      ```
+
+      À noter : le compilateur a rempli le **2e** argument en premier. L'ordre
+      des lignes `mov` ne signifie rien. C'est **le nom du registre** qui
+      indique de quel argument il s'agit. Quand des registres sont copiés dans
+      d'autres registres avant un appel, suivre les copies de haut en bas et
+      lire le contenu final des registres au moment du `call`.
+
+      Un argument de type pointeur apparaît sous la forme d'un `lea` (page 3),
+      car le `&s` du C est une adresse :
+
+      ```
+        4011e3:  lea    rax,[rbp-0x10]   ; rax = address of s
+        4011e7:  mov    rdi,rax          ; 1st argument = &s
+        4011ea:  call   40118c <bump>    ; bump(&s)
+      ```
+
+      L'appel à `printf("%d %d %lx\n", m, s, big)` utilise quatre arguments :
+
+      ```
+        4011ef:  mov    edx,DWORD PTR [rbp-0x10]  ; 3rd: s
+        4011f2:  mov    rcx,QWORD PTR [rbp-0x8]   ; 4th: big (8 bytes, so rcx)
+        4011f6:  mov    eax,DWORD PTR [rbp-0xc]   ; eax = m ...
+        4011f9:  mov    esi,eax                   ; ... 2nd: m (copied through eax)
+        4011fb:  mov    edi,0x402004              ; 1st: address of the text "%d %d %lx\n"
+        401200:  mov    eax,0x0                   ; printf-style functions want al = 0 here
+        401205:  call   401040 <printf@plt>
+      ```
+
+      Le `mov eax,0x0` placé avant `printf` n'est pas un argument. Les fonctions
+      qui acceptent un nombre variable d'arguments (`printf`, `scanf`)
+      attendent dans `al` le nombre d'arguments en virgule flottante, soit 0
+      ici.
+
+      ## Côté appelé : du code réel tiré de `mix`
+
+      Avec `-O0`, la première chose que fait une fonction après son prologue
+      est de copier ses registres d'arguments dans ses propres emplacements de
+      pile :
+
+      ```
+        40113e:  mov    DWORD PTR [rbp-0x14],edi  ; a lives at [rbp-0x14] from now on
+        401141:  mov    DWORD PTR [rbp-0x18],esi  ; b lives at [rbp-0x18] from now on
+      ```
+
+      Ces lignes servent de clé de déchiffrement. Noter « `[rbp-0x14]` = 1er
+      argument, `[rbp-0x18]` = 2e argument » : chaque utilisation ultérieure de
+      ces emplacements devient alors lisible.
+
+      ## Qui a le droit d'écraser quel registre
+
+      Une fonction appelée peut écraser librement `rax`, `rcx`, `rdx`, `rsi`,
+      `rdi` et `r8` à `r11` (registres **sauvegardés par l'appelant**,
+      caller-saved). Elle doit laisser `rbx`, `rbp`, `rsp` et `r12` à `r15`
+      tels qu'elle les a trouvés (registres **sauvegardés par l'appelé**,
+      callee-saved). Après un `call`, quel qu'il soit, il ne faut donc pas
+      supposer que `rdi` ou `rax` contiennent encore ce qu'ils contenaient
+      avant.
+
+  - name: "7. Ordre des octets : petit-boutisme (Byte order: little-endian)"
+    type: markdown
+    content: |
+      La mémoire est une longue rangée d'octets, chacun ayant sa propre adresse.
+      Un nombre plus grand qu'un octet occupe plusieurs octets voisins. Le
+      **boutisme** (endianness) est l'ordre de ces octets. x86-64 est
+      **petit-boutiste** (little-endian) : l'octet de poids le plus **faible**
+      (le « petit bout », les deux chiffres hexadécimaux les plus à droite) va
+      à l'adresse la plus **basse**.
+
+      Le programme d'entraînement stocke `long big = 0x1122334455667788;` sur
+      8 octets :
+
+      ```
+      the number:   0x 11 22 33 44 55 66 77 88
+                       |  |  |  |  |  |  |  |
+                       |  |  |  |  |  |  |  +--> lowest address  (+0)
+                       |  |  |  |  |  |  +-----> +1
+                       |  |  |  |  |  +--------> +2
+                       |  |  |  |  +-----------> +3
+                       |  |  |  +--------------> +4
+                       |  |  +-----------------> +5
+                       |  +--------------------> +6
+                       +-----------------------> highest address (+7)
+
+      memory, lowest address first:
+
+      address:  +0   +1   +2   +3   +4   +5   +6   +7
+              +----+----+----+----+----+----+----+----+
+      byte:   | 88 | 77 | 66 | 55 | 44 | 33 | 22 | 11 |
+              +----+----+----+----+----+----+----+----+
+      ```
+
+      ## Le voir dans gdb (sortie réelle)
+
+      Demander à gdb les mêmes 8 octets de deux façons :
+
+      ```
+      (gdb) x/8xb $rbp-0x8
+      0x7fffffffebd8: 0x88    0x77    0x66    0x55    0x44    0x33    0x22    0x11
+      (gdb) x/gx $rbp-0x8
+      0x7fffffffebd8: 0x1122334455667788
+      ```
+
+      - `x/8xb` affiche **8 octets isolés** dans l'ordre de la mémoire, l'adresse
+        la plus basse en premier. Le nombre semble à l'envers.
+      - `x/gx` affiche **une seule valeur de 8 octets**. gdb remet les octets
+        dans le bon ordre : on voit donc le vrai nombre.
+
+      Aucune des deux vues n'est fausse. Ce sont deux regards sur la même
+      mémoire. Chaque fois qu'on lit un nombre dans une vue octet par octet
+      (`x/..xb`, `objdump -s`, un affichage hexadécimal brut, `xxd`), il faut
+      inverser les octets.
+
+      ## Le voir dans objdump (sortie réelle)
+
+      Les nombres écrits à l'intérieur des instructions sont eux aussi stockés
+      en petit-boutisme :
+
+      ```
+        4011b6:       48 b8 88 77 66 55 44    movabs rax,0x1122334455667788
+        4011bd:       33 22 11
+        4011fb:       bf 04 20 40 00          mov    edi,0x402004
+      ```
+
+      Après le code propre à l'instruction (`48 b8`, `bf`) viennent les octets
+      du nombre, petit bout en premier : `88 77 66 ...` et `04 20 40 00`.
+
+      ## Convertir en Python
+
+      ```
+      >>> hex(int.from_bytes(bytes.fromhex("8877665544332211"), "little"))
+      '0x1122334455667788'
+      >>> (0x1122334455667788).to_bytes(8, "little").hex()
+      '8877665544332211'
+      ```
+
+      pwntools (installé dans le dojo) propose la même chose avec `u64(...)` et
+      `p64(...)`.
+
+      **Seul l'ordre des octets s'inverse, jamais les deux chiffres hexadécimaux à l'intérieur d'un octet.**
+      `0x12ab` est stocké sous la forme des octets `ab 12`. Pour le relire, on
+      inverse les octets et on obtient `12 ab`, soit `0x12ab`. Inverser chiffre
+      par chiffre (`ba21`) est faux. Il faut travailler par octets entiers,
+      deux chiffres hexadécimaux à la fois.
+
+  - name: "8. Boucles (Loops)"
+    type: markdown
+    content: |
+      L'assembleur n'a ni `for` ni `while`. Une boucle (loop) est un saut
+      conditionnel qui repart **en arrière**, vers une adresse antérieure. Un
+      saut dont l'adresse cible est plus basse que sa propre adresse signale
+      une boucle.
+
+      ## La forme que `gcc -O0` donne à une boucle `for`
+
+      ```
+              set up           (i = 1)
+              jmp CHECK        (test before the first round)
+      BODY:   the loop body    (total += i)
+              the step         (i++)
+      CHECK:  cmp i, n
+              jle BODY         (jump BACK while i <= n)
+              after the loop
+      ```
+
+      Le test se trouve en bas, et le premier `jmp` y descend directement.
+      Ainsi, une boucle qui doit s'exécuter zéro fois s'exécute bien zéro fois.
+
+      ## Sortie réelle : `sum_to`
+
+      ```c
+      int sum_to(int n) {
+          int total = 0;
+          for (int i = 1; i <= n; i++) {
+              total += i;
+          }
+          return total;
+      }
+      ```
+
+      ```
+      000000000040115a <sum_to>:
+        40115a:  endbr64
+        40115e:  push   rbp
+        40115f:  mov    rbp,rsp
+        401162:  mov    DWORD PTR [rbp-0x14],edi    ; n = 1st argument
+        401165:  mov    DWORD PTR [rbp-0x4],0x0     ; total = 0
+        40116c:  mov    DWORD PTR [rbp-0x8],0x1     ; i = 1
+        401173:  jmp    40117f <sum_to+0x25>        ; go to the check
+        401175:  mov    eax,DWORD PTR [rbp-0x8]     ; BODY: eax = i
+        401178:  add    DWORD PTR [rbp-0x4],eax     ;       total += i
+        40117b:  add    DWORD PTR [rbp-0x8],0x1     ; STEP: i++
+        40117f:  mov    eax,DWORD PTR [rbp-0x8]     ; CHECK: eax = i
+        401182:  cmp    eax,DWORD PTR [rbp-0x14]    ;        compare i with n
+        401185:  jle    401175 <sum_to+0x1b>        ;        i <= n (signed)? back to BODY
+        401187:  mov    eax,DWORD PTR [rbp-0x4]     ; return total
+        40118a:  pop    rbp
+        40118b:  ret
+      ```
+
+      Comment repérer les éléments de n'importe quelle boucle :
+
+      - **Le saut en arrière** est `jle 401175`, à l'adresse `401185` :
+        0x401175 est plus bas que 0x401185. Tout ce qui va de 0x401175 jusqu'au
+        saut constitue la boucle.
+      - **Le compteur** est l'emplacement qui augmente d'une quantité fixe à
+        chaque tour (`add DWORD PTR [rbp-0x8],0x1`) et qui est comparé en bas.
+      - **L'accumulateur** est l'emplacement qui recueille un résultat
+        (`total`, ici `[rbp-0x4]`). Sa valeur de départ est celle du `mov` qui
+        y écrit avant la boucle.
+      - **Le nombre de tours** se déduit du `cmp` et de la famille du saut :
+        `jle` continue tant que `i <= n`.
+
+      ## La regarder tourner (sortie réelle de gdb)
+
+      Un point d'arrêt (breakpoint) a été posé sur le `cmp` à 0x401182, et deux
+      `int` ont été affichés à partir de `[rbp-0x8]` à chaque arrêt. `x/2dw`
+      signifie « 2 valeurs, en décimal, de 4 octets chacune » ; la première est
+      `i` à `[rbp-0x8]`, la seconde est `total` à `[rbp-0x4]`, soit les
+      4 octets suivants vers le haut :
+
+      ```
+      (gdb) break *0x401182
+      Breakpoint 2 at 0x401182
+      (gdb) continue
+      Breakpoint 2, 0x0000000000401182 in sum_to ()
+      (gdb) x/2dw $rbp-0x8
+      0x7fffffffebb8: 1       0
+      ```
+
+      Les commandes `continue` et `x/2dw $rbp-0x8` ont été répétées quatre fois
+      de plus. Les lignes affichées par `x` étaient :
+
+      ```
+      0x7fffffffebb8: 2       1
+      0x7fffffffebb8: 3       3
+      0x7fffffffebb8: 4       6
+      0x7fffffffebb8: 5       10
+      ```
+
+      Au dernier arrêt, `i` vaut 5, ce qui n'est pas `<= 4` : `jle` ne saute
+      donc pas et la fonction renvoie 10. (`main` appelle ensuite `bump(&s)`,
+      ce qui explique que le programme affiche 11.)
+
+      Quand le calcul d'une boucle est difficile à faire à la main, le recopier
+      en Python, une ligne par instruction, et laisser Python exécuter les
+      tours. Conserver le retour à zéro sur 32 bits avec `& 0xffffffff` après
+      chaque étape.
+
+  - name: "9. Exemple détaillé : du C à objdump puis à gdb (Worked example: from C to objdump to gdb)"
+    type: markdown
+    content: |
+      Cette page fait passer le programme d'entraînement de la page 1 par toute
+      la démarche à appliquer à chaque défi : tout lire dans objdump, puis
+      confirmer cette lecture dans gdb. Toutes les sorties ci-dessous sont
+      réelles ; seuls les commentaires après `;` ont été ajoutés.
+
+      ## Étape 1 : compiler et exécuter
+
+      ```
+      $ gcc -O0 -fno-stack-protector -no-pie -fno-pie -o toy toy.c
+      $ ./toy
+      130 11 1122334455667788
+      ```
+
+      Avec `-no-pie`, le programme est chargé aux mêmes adresses à chaque fois :
+      les adresses affichées par objdump sont donc celles que l'on retrouve
+      dans gdb. Les défis sont construits de la même façon.
+
+      ## Étape 2 : désassembler
+
+      ```
+      $ objdump -d -M intel toy | more
+      ```
+
+      `more` affiche un écran à la fois : Espace pour l'écran suivant, `q` pour
+      quitter. Taper `/<main>:` puis Entrée pour aller directement à `main`.
+      (Ou n'afficher que `main` :
+      `objdump -d -M intel --disassemble=main toy`.) Voici le résultat :
+
+      ```
+      00000000004011aa <main>:
+        4011aa:       f3 0f 1e fa             endbr64
+        4011ae:       55                      push   rbp
+        4011af:       48 89 e5                mov    rbp,rsp
+        4011b2:       48 83 ec 10             sub    rsp,0x10
+        4011b6:       48 b8 88 77 66 55 44    movabs rax,0x1122334455667788
+        4011bd:       33 22 11
+        4011c0:       48 89 45 f8             mov    QWORD PTR [rbp-0x8],rax
+        4011c4:       be 07 00 00 00          mov    esi,0x7
+        4011c9:       bf 05 00 00 00          mov    edi,0x5
+        4011ce:       e8 63 ff ff ff          call   401136 <mix>
+        4011d3:       89 45 f4                mov    DWORD PTR [rbp-0xc],eax
+        4011d6:       bf 04 00 00 00          mov    edi,0x4
+        4011db:       e8 7a ff ff ff          call   40115a <sum_to>
+        4011e0:       89 45 f0                mov    DWORD PTR [rbp-0x10],eax
+        4011e3:       48 8d 45 f0             lea    rax,[rbp-0x10]
+        4011e7:       48 89 c7                mov    rdi,rax
+        4011ea:       e8 9d ff ff ff          call   40118c <bump>
+        4011ef:       8b 55 f0                mov    edx,DWORD PTR [rbp-0x10]
+        4011f2:       48 8b 4d f8             mov    rcx,QWORD PTR [rbp-0x8]
+        4011f6:       8b 45 f4                mov    eax,DWORD PTR [rbp-0xc]
+        4011f9:       89 c6                   mov    esi,eax
+        4011fb:       bf 04 20 40 00          mov    edi,0x402004
+        401200:       b8 00 00 00 00          mov    eax,0x0
+        401205:       e8 36 fe ff ff          call   401040 <printf@plt>
+        40120a:       b8 00 00 00 00          mov    eax,0x0
+        40120f:       c9                      leave
+        401210:       c3                      ret
+      ```
+
+      ## Étape 3 : parcourir `main` ligne par ligne
+
+      | Adresse | Instruction | Signification | C |
+      |---|---|---|---|
+      | 4011aa | `endbr64` | marqueur de début de fonction ; à ignorer | |
+      | 4011ae-4011b2 | `push rbp` / `mov rbp,rsp` / `sub rsp,0x10` | prologue : nouveau cadre avec 0x10 octets pour les variables locales | `{` |
+      | 4011b6 | `movabs rax,0x1122334455667788` | place la constante de 8 octets dans `rax` (les octets de cette instruction débordent sur la ligne suivante) | |
+      | 4011c0 | `mov QWORD PTR [rbp-0x8],rax` | la stocke dans une variable locale de 8 octets | `long big = 0x1122...;` |
+      | 4011c4 | `mov esi,0x7` | 2e argument = 7 | |
+      | 4011c9 | `mov edi,0x5` | 1er argument = 5 | |
+      | 4011ce | `call 401136 <mix>` | appelle `mix` | `mix(5, 7)` |
+      | 4011d3 | `mov DWORD PTR [rbp-0xc],eax` | sauvegarde la valeur de retour dans une variable locale de 4 octets | `int m = ...;` |
+      | 4011d6 | `mov edi,0x4` | 1er argument = 4 | |
+      | 4011db | `call 40115a <sum_to>` | appelle `sum_to` | `sum_to(4)` |
+      | 4011e0 | `mov DWORD PTR [rbp-0x10],eax` | sauvegarde la valeur de retour | `int s = ...;` |
+      | 4011e3 | `lea rax,[rbp-0x10]` | `rax` = l'**adresse** de `s` | `&s` |
+      | 4011e7 | `mov rdi,rax` | 1er argument = cette adresse | |
+      | 4011ea | `call 40118c <bump>` | appelle `bump` | `bump(&s);` |
+      | 4011ef-401200 | cinq `mov` | chargent les arguments de `printf` (page 6) | |
+      | 401205 | `call 401040 <printf@plt>` | appelle `printf`, de la bibliothèque C | `printf(...)` |
+      | 40120a | `mov eax,0x0` | valeur de retour 0 | `return 0;` |
+      | 40120f-401210 | `leave` / `ret` | épilogue | `}` |
+
+      À partir des écritures en mémoire, on peut maintenant nommer chaque
+      variable locale :
+
+      ```
+      [rbp-0x8]   8 bytes   big
+      [rbp-0xc]   4 bytes   m   (return value of mix)
+      [rbp-0x10]  4 bytes   s   (return value of sum_to, then bumped)
+      ```
+
+      Qu'y a-t-il à `0x402004` ? C'est une adresse, passée comme premier
+      argument à `printf` : il s'agit donc probablement du texte de format. gdb
+      le confirme à l'étape 4.
+
+      ## Étape 4 : confirmer dans gdb
+
+      Lancer le débogueur (debugger) avec `gdb ./toy`. Dans le dojo, gdb charge
+      **pwndbg** : l'invite affiche donc `pwndbg>` et chaque arrêt affiche en
+      plus un grand panneau avec les registres, le code et la pile. Les
+      commandes ci-dessous fonctionnent de la même façon. Cette transcription a
+      été réalisée avec gdb seul, pour rester courte. Les lignes qui suivent
+      `(gdb)` sont ce qui a été tapé ; tout le reste est la réponse de gdb,
+      recopiée telle quelle à deux coupes près : les deux lignes
+      `Thread debugging ...` que gdb affiche après `run` ont été retirées,
+      ainsi que certaines lignes répétées après `stepi` (l'endroit est
+      signalé). Les adresses de pile (`0x7fff...`) peuvent différer d'une
+      machine à l'autre ; les adresses de code (`0x401...`), non.
+
+      **S'arrêter sur la première instruction de `mix` et regarder les arguments.**
+
+      ```
+      (gdb) break *mix
+      Breakpoint 1 at 0x401136
+      (gdb) run
+      Breakpoint 1, 0x0000000000401136 in mix ()
+      (gdb) info registers rdi rsi rsp rbp rip
+      rdi            0x5                 5
+      rsi            0x7                 7
+      rsp            0x7fffffffebc8      0x7fffffffebc8
+      rbp            0x7fffffffebe0      0x7fffffffebe0
+      rip            0x401136            0x401136 <mix>
+      (gdb) x/gx $rsp
+      0x7fffffffebc8: 0x00000000004011d3
+      ```
+
+      `rdi` = 5 et `rsi` = 7 : la convention d'appel en action. `rip` se trouve
+      au début de `mix`. Les 8 octets au sommet de la pile sont l'adresse de
+      retour, `0x4011d3`, c'est-à-dire la ligne qui suit `call mix` dans
+      `main`.
+
+      Le `*` de `break *mix` signifie « l'adresse exacte ». Sans le `*`,
+      `break mix` s'arrête quelques instructions plus loin, après le prologue
+      (sortie réelle : `break mix` a donné `Breakpoint 1 at 0x40113e`).
+
+      **Traverser le prologue une instruction à la fois.** `display/i $pc`
+      demande à gdb d'afficher la prochaine instruction après chaque pas.
+      `stepi` (en abrégé : `si`) exécute exactement une instruction.
+
+      ```
+      (gdb) display/i $pc
+      (gdb) stepi
+      0x000000000040113a in mix ()
+      1: x/i $pc
+      => 0x40113a <mix+4>:    push   rbp
+      (gdb) stepi
+      0x000000000040113b in mix ()
+      1: x/i $pc
+      => 0x40113b <mix+5>:    mov    rbp,rsp
+      (gdb) info registers rsp rbp
+      rsp            0x7fffffffebc0      0x7fffffffebc0
+      rbp            0x7fffffffebe0      0x7fffffffebe0
+      (gdb) x/2gx $rsp
+      0x7fffffffebc0: 0x00007fffffffebe0      0x00000000004011d3
+      ```
+
+      **La ligne `=>` est l'instruction sur le point de s'exécuter, pas celle qui vient de s'exécuter.**
+      Après le second `stepi`, `push rbp` a été exécuté : `rsp` a diminué de 8
+      (de `...ebc8` à `...ebc0`), et le sommet de la pile contient maintenant
+      l'ancien `rbp` (`0x7fffffffebe0`), avec l'adresse de retour juste
+      au-dessus.
+
+      **Regarder les arguments arriver dans leurs emplacements.** À partir
+      d'ici, les lignes `0x... in mix ()` et `1: x/i $pc` que gdb affiche après
+      chaque `stepi` sont retirées ; seule la ligne `=>` est conservée.
+
+      ```
+      (gdb) stepi
+      => 0x40113e <mix+8>:    mov    DWORD PTR [rbp-0x14],edi
+      (gdb) stepi
+      => 0x401141 <mix+11>:   mov    DWORD PTR [rbp-0x18],esi
+      (gdb) stepi
+      => 0x401144 <mix+14>:   mov    eax,DWORD PTR [rbp-0x14]
+      (gdb) x/2wx $rbp-0x18
+      0x7fffffffeba8: 0x00000007      0x00000005
+      ```
+
+      `x/2wx $rbp-0x18` lit deux valeurs de 4 octets à partir de `rbp-0x18` :
+      `b` = 7 à `[rbp-0x18]`, puis `a` = 5 quatre octets plus haut, à
+      `[rbp-0x14]`.
+
+      **Regarder les calculs.**
+
+      ```
+      (gdb) stepi
+      => 0x401147 <mix+17>:   imul   eax,DWORD PTR [rbp-0x18]
+      (gdb) stepi
+      => 0x40114b <mix+21>:   mov    DWORD PTR [rbp-0x4],eax
+      (gdb) info registers rax
+      rax            0x23                35
+      (gdb) stepi
+      => 0x40114e <mix+24>:   add    DWORD PTR [rbp-0x4],0x64
+      (gdb) stepi
+      => 0x401152 <mix+28>:   mov    eax,DWORD PTR [rbp-0x4]
+      (gdb) x/wx $rbp-0x4
+      0x7fffffffebbc: 0x00000087
+      (gdb) stepi
+      => 0x401155 <mix+31>:   sub    eax,DWORD PTR [rbp-0x14]
+      (gdb) stepi
+      => 0x401158 <mix+34>:   pop    rbp
+      (gdb) info registers rax
+      rax            0x82                130
+      ```
+
+      5 * 7 = 35 = 0x23. 35 + 100 = 135 = 0x87, stocké dans `t`. 135 - 5 = 130 =
+      0x82 dans `eax`, la valeur de retour. Chaque nombre correspond au C.
+
+      **Revenir dans `main`.**
+
+      ```
+      (gdb) stepi
+      => 0x401159 <mix+35>:   ret
+      (gdb) stepi
+      0x00000000004011d3 in main ()
+      => 0x4011d3 <main+41>:  mov    DWORD PTR [rbp-0xc],eax
+      (gdb) info registers rip rax
+      rip            0x4011d3            0x4011d3 <main+41>
+      rax            0x82                130
+      ```
+
+      Ici, la ligne de position de gdb (`0x00000000004011d3 in main ()`) a été
+      conservée, car elle nomme désormais une autre fonction. `ret` a retiré
+      l'adresse de retour de la pile et l'a placée dans `rip`. L'exécution est
+      revenue dans `main`, une ligne après le `call`, avec le résultat dans
+      `rax`.
+
+      **Regarder la mémoire de `main`.**
+
+      ```
+      (gdb) x/8xb $rbp-0x8
+      0x7fffffffebd8: 0x88    0x77    0x66    0x55    0x44    0x33    0x22    0x11
+      (gdb) x/gx $rbp-0x8
+      0x7fffffffebd8: 0x1122334455667788
+      (gdb) x/s 0x402004
+      0x402004:       "%d %d %lx\n"
+      ```
+
+      `big`, octet par octet puis comme un seul nombre (page 7), et l'hypothèse
+      de l'étape 3 confirmée : `0x402004` contient le texte de format.
+
+      ## La méthode, en une liste
+
+      1. Lancer le programme une fois pour voir ce qu'il demande.
+      2. Lancer `objdump -d -M intel` et chercher `<main>:`. Ignorer les appels
+         de mise en place du début, qui n'ont rien à voir avec l'entrée
+         fournie.
+      3. Nommer les emplacements de pile : où les arguments sont stockés, où
+         `scanf` écrit (le `lea` qui le précède), ce que signifie chaque `mov`
+         vers un emplacement.
+      4. Traduire la partie intéressante en C ou en Python, une ligne par
+         instruction.
+      5. Vérifier cette lecture dans gdb : poser un point d'arrêt avant la
+         partie intéressante, avancer avec `stepi`, puis comparer les registres
+         et la mémoire avec ce qui était attendu.
+
+  - name: "10. Lire les sorties d'objdump et de gdb (How to read objdump and gdb output)"
+    type: markdown
+    content: |
+      ## objdump -d -M intel
+
+      ```
+      $ objdump -d -M intel /challenge/<name> | more
+      $ objdump -d -M intel --disassemble=main /challenge/<name>
+      ```
+
+      `-d` demande de désassembler le code. `-M intel` choisit la syntaxe Intel.
+      `| more` affiche la sortie un écran à la fois (Espace : écran suivant,
+      `/text` puis Entrée : recherche, `q` : quitter). `--disassemble=main`
+      n'affiche que la fonction nommée, souvent assez courte pour se passer de
+      pagination. Pour garder une copie dans laquelle chercher avec un éditeur,
+      l'enregistrer : `objdump -d -M intel /challenge/<name> > ~/dis.txt`, puis
+      `nano ~/dis.txt`.
+
+      Le début de la sortie ressemble à ceci (sortie réelle du programme
+      d'entraînement) :
+
+      ```
+      toy:     file format elf64-x86-64      <- the file and its type (64-bit Linux ELF)
+
+      Disassembly of section .init:          <- a section: a named part of the file
+
+      0000000000401000 <_init>:              <- a function: its start address and <name>
+      ```
+
+      Toutes les fonctions sont listées : `_init`, `_start` et d'autres morceaux
+      de code auxiliaire ajoutés par le compilateur. On peut tous les ignorer.
+      Chercher `<main>:` et lire à partir de là, ainsi que toute fonction
+      appelée par `main` dont le nom n'est pas celui d'une fonction connue de
+      la bibliothèque C.
+
+      **Chaque ligne d'instruction comporte trois colonnes :**
+
+      ```
+        40114e:       83 45 fc 64             add    DWORD PTR [rbp-0x4],0x64
+        |______|      |_________|             |____________________________|
+         address     machine-code bytes             the instruction
+                     (what the CPU reads)        (mnemonic, then operands:
+                                                  destination, then source)
+      ```
+
+      - **Adresse** (en hexadécimal) : l'endroit où cette instruction se trouve
+        en mémoire. Elle s'utilise avec gdb (`break *0x40114e`).
+      - **Octets** : le code machine lui-même. On peut en général les ignorer,
+        sauf que les nombres qu'ils contiennent sont en petit-boutisme (ici,
+        `64` est le `0x64`). Une instruction longue peut déborder sur une
+        seconde ligne, qui comporte une adresse et des octets mais pas de texte
+        d'instruction :
+
+        ```
+          4011b6:       48 b8 88 77 66 55 44    movabs rax,0x1122334455667788
+          4011bd:       33 22 11
+        ```
+
+      - **Instruction** : la partie qu'on lit.
+
+      **Les indications supplémentaires ajoutées par objdump :**
+
+      | Ce qu'on voit | Signification |
+      |---|---|
+      | `jmp 40117f <sum_to+0x25>` | l'adresse cible, puis cette même adresse écrite sous la forme « 0x25 octets après le début de `sum_to` » |
+      | `call 401040 <printf@plt>` | un appel à une fonction de bibliothèque partagée (`printf`). `@plt` est le petit relais qui la retrouve à l'exécution. |
+      | `mov rax,QWORD PTR [rip+0x2d41]        # 404068 <stdout@GLIBC_2.2.5>` | après le `#`, objdump a calculé l'adresse réelle (`404068`) et son nom. Ici : la variable globale `stdout`. |
+      | `__isoc99_scanf` | le nom que la bibliothèque C donne à `scanf` |
+
+      **Afficher des données, pas du code :**
+
+      ```
+      $ objdump -s -j .rodata /challenge/<name>
+      ```
+
+      affiche la section des données en lecture seule (nombres constants et
+      texte) sous forme de lignes : l'adresse du premier octet de la ligne,
+      puis 16 octets en hexadécimal, puis les mêmes octets sous forme de texte.
+      Les octets sont dans l'ordre de la mémoire : les nombres de plusieurs
+      octets apparaissent donc inversés (page 7).
+
+      ## Ce que signifie `[rbp-0x10]`, encore une fois
+
+      - `rbp` contient une adresse (le cadre en cours).
+      - `rbp-0x10` est l'adresse située 16 octets plus bas.
+      - `[...]` désigne la mémoire à cette adresse.
+      - `DWORD PTR` placé devant en désigne 4 octets.
+
+      Donc `mov eax, DWORD PTR [rbp-0x10]` = « lire dans `eax` la variable
+      locale de 4 octets située 16 octets sous `rbp` ». Deux instructions qui
+      utilisent le même `[rbp-0x10]` utilisent la même variable.
+
+      ## Les commandes gdb nécessaires
+
+      | Commande | Abrégé | Ce qu'elle fait |
+      |---|---|---|
+      | `gdb /challenge/<name>` | | lance gdb sur un programme (qui ne s'exécute pas encore) |
+      | `break main` | `b main` | s'arrête au début de `main` (après son prologue) |
+      | `break *0x401182` | `b *0x401182` | s'arrête à cette adresse exacte |
+      | `run` | `r` | démarre le programme. Taper les entrées qu'il demande. |
+      | `stepi` | `si` | exécute une instruction ; entre dans les appels |
+      | `nexti` | `ni` | exécute une instruction ; exécute un `call` entier sans s'arrêter à l'intérieur |
+      | `continue` | `c` | exécute jusqu'au prochain point d'arrêt |
+      | `finish` | | exécute jusqu'au retour de la fonction en cours |
+      | `info registers` | `i r` | affiche tous les registres ; `i r rax rdi` n'affiche que ceux-là |
+      | `p/x $rax` | | affiche un registre en hexadécimal (`p/d` pour le décimal) |
+      | `x/5i $rip` | | affiche les 5 prochaines instructions |
+      | `x/8gx $rsp` | | affiche 8 valeurs de 8 octets, à partir du sommet de la pile |
+      | `disassemble` | | affiche toute la fonction en cours, avec `=>` sur la prochaine instruction |
+      | `display/i $pc` | | affiche la prochaine instruction après chaque pas |
+      | `set disassembly-flavor intel` | | syntaxe Intel dans gdb seul (pwndbg l'utilise déjà) |
+      | `quit` | `q` | quitte gdb |
+
+      Dans gdb, les noms de registres commencent par `$` : `$rax`, `$rsp`,
+      `$rip`. `$pc` (« program counter », compteur de programme) est un autre
+      nom de `$rip`.
+
+      **`break main` ou `break *main`.** Sortie réelle du programme
+      d'entraînement, où `main` commence à `0x4011aa` :
+
+      ```
+      (gdb) break main
+      Breakpoint 3 at 0x4011b2
+      ```
+
+      `break main` s'arrête 8 octets après le début, une fois `push rbp` et
+      `mov rbp,rsp` exécutés : `rbp` est donc déjà en place. `break *main`
+      s'arrête sur le tout premier octet.
+
+      ## Lire `info registers`
+
+      ```
+      rax            0x82                130
+      rsp            0x7fffffffebc0      0x7fffffffebc0
+      rip            0x4011d3            0x4011d3 <main+41>
+      eflags         0x246               [ PF ZF IF ]
+      ```
+
+      Trois colonnes : le registre, sa valeur en hexadécimal, et la même valeur
+      sous une forme « naturelle » : en décimal pour les registres de données,
+      sous forme d'adresse (avec le nom de la fonction s'il y en a un) pour
+      `rsp`/`rip`, et sous forme de liste des indicateurs qui valent 1 pour
+      `eflags`.
+
+      ## Lire `x`
+
+      `x` signifie « examiner la mémoire ». Sa forme est `x/NFU ADDRESS` :
+
+      ```
+      x / 8  g  x   $rsp
+          |  |  |    +-- where to start (a number, a register, or math like $rbp-0x8)
+          |  |  +------- F, format: x hex, d decimal, u unsigned, s text, i instructions, c character
+          |  +---------- U, unit size: b 1 byte, h 2 bytes, w 4 bytes, g 8 bytes
+          +------------- N, how many units
+      ```
+
+      Sortie réelle de `x/8gx $rsp`, à l'arrêt sur `break main` dans le
+      programme d'entraînement :
+
+      ```
+      0x7fffffffebe0: 0x00007fffffffec80      0x00007ffff7dd01ca
+      0x7fffffffebf0: 0x00007fffffffec30      0x00007fffffffed08
+      0x7fffffffec00: 0x0000000100400040      0x00000000004011aa
+      0x7fffffffec10: 0x00007fffffffed08      0xecfe9c7ed3e60407
+      ```
+
+      - La colonne de gauche est l'adresse de la **première** valeur de la
+        ligne.
+      - Chaque valeur `g` occupe 8 octets : chaque ligne couvre donc 16 octets,
+        et l'adresse de la ligne suivante est plus haute de 0x10. La seconde
+        valeur de la première ligne se trouve à `0x7fffffffebe8`.
+      - Ici, au début de `main` (`rsp` = `rbp`) : la première valeur est le
+        `rbp` sauvegardé, la seconde est l'adresse de retour de `main` vers la
+        bibliothèque C. Les autres appartiennent au code qui a appelé `main` ;
+        on peut les ignorer. (La toute dernière valeur a changé à chacune des
+        exécutions essayées.)
+
+      L'unité change ce qu'on voit. `x/8xb` affiche les octets dans l'ordre de
+      la mémoire ; `x/2wx` et `x/gx` réassemblent les octets de chaque unité en
+      un nombre (page 7). Choisir l'unité qui correspond à la variable : `w`
+      pour un `int`, `g` pour un `long` ou un pointeur.
+
+      Les adresses de pile (`0x7fff...`) diffèrent d'une machine à l'autre. Les
+      adresses de code (`0x401...`) correspondent à celles d'objdump.
+
+  - name: "11. Glossaire (Glossary)"
+    type: markdown
+    content: |
+      | Terme | Signification |
+      |---|---|
+      | **accumulateur** (accumulator) | une variable qu'une boucle met à jour à chaque tour pour construire un résultat |
+      | **adresse** (address) | le nombre qui indique où un octet se trouve en mémoire |
+      | **assembleur** (assembly) | la forme textuelle lisible des instructions machine |
+      | **syntaxe AT&T** (AT&T syntax) | l'autre façon d'écrire l'assembleur x86 : source en premier, `%` devant les registres. C'est la syntaxe par défaut d'objdump. |
+      | **pointeur de base (`rbp`)** (base pointer) | registre qui repère le cadre de pile de la fonction en cours ; les variables locales se trouvent à `[rbp-...]` |
+      | **bit** | un seul 0 ou 1 |
+      | **octet** (byte) | 8 bits ; deux chiffres hexadécimaux ; le plus petit morceau de mémoire ayant sa propre adresse |
+      | **appelé / appelant** (callee / caller) | la fonction qui est appelée / la fonction qui effectue l'appel |
+      | **convention d'appel** (calling convention) | l'accord sur l'endroit où vont les arguments et les valeurs de retour (`rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9` ; retour dans `rax`) |
+      | **compilateur** (compiler) | programme qui transforme le code source (C) en code machine (`gcc`) |
+      | **saut conditionnel (`jcc`)** (conditional jump) | un saut qui n'a lieu que si les indicateurs le disent (`je`, `jl`, `ja`, ...) |
+      | **compteur** (counter) | la variable de boucle qui compte les tours (`i`) |
+      | **débogueur** (debugger) | un programme qui en exécute un autre pas à pas et permet de regarder à l'intérieur (`gdb`) |
+      | **désassembleur** (disassembler) | programme qui retransforme le code machine en assembleur (`objdump`) |
+      | **déplacement** (displacement) | le nombre fixe d'un opérande mémoire, comme le `-0x14` de `[rbp-0x14]` |
+      | **DWORD / QWORD** | 4 octets / 8 octets (« double word », « quad word ») ; `WORD` vaut 2 octets |
+      | **boutisme** (endianness) | l'ordre des octets d'un nombre en mémoire |
+      | **épilogue** (epilogue) | les instructions qui démontent un cadre de pile (`leave` ou `pop rbp`, puis `ret`) |
+      | **indicateurs** (flags) | bits isolés de `rflags` qui enregistrent des faits sur le dernier résultat (`ZF`, `SF`, `CF`, `OF`) |
+      | **hexadécimal** (hex) | base 16 ; chiffres 0-9 puis a-f ; s'écrit avec `0x` devant |
+      | **immédiat** (immediate) | un nombre écrit directement dans une instruction, comme le `0x64` de `add eax,0x64` |
+      | **instruction** | une commande destinée au processeur |
+      | **pointeur d'instruction (`rip`)** (instruction pointer) | registre qui contient l'adresse de la prochaine instruction |
+      | **syntaxe Intel** (Intel syntax) | la façon d'écrire l'assembleur utilisée ici : destination en premier (`mov dst, src`) |
+      | **petit-boutisme** (little-endian) | l'octet de poids faible est stocké à l'adresse la plus basse ; c'est ce qu'utilise x86-64 |
+      | **code machine** (machine code) | les octets que le processeur exécute réellement |
+      | **mnémonique** (mnemonic) | le nom d'une instruction, comme `mov` ou `add` |
+      | **`-O0`** | option de gcc pour désactiver l'optimisation : une ligne de C devient quelques instructions simples |
+      | **opérande** (operand) | l'un des éléments sur lesquels une instruction travaille : un registre, un immédiat ou de la mémoire |
+      | **pointeur** (pointer) | une valeur qui est l'adresse d'autre chose |
+      | **pop / push** (dépiler / empiler) | retirer la valeur au sommet de la pile / poser une valeur à son sommet |
+      | **prologue** | les instructions qui mettent en place un cadre de pile (`push rbp; mov rbp,rsp; sub rsp,N`) |
+      | **pwndbg** | une extension de gdb, installée dans le dojo, qui affiche les registres, le code et la pile à chaque arrêt |
+      | **zone rouge** (red zone) | 128 octets sous `rsp` qu'une fonction qui n'appelle rien peut utiliser sans déplacer `rsp` |
+      | **registre** (register) | un petit emplacement de stockage rapide à l'intérieur du processeur (`rax`, `rdi`, ...) |
+      | **adresse de retour** (return address) | l'adresse que `call` empile pour que `ret` sache où revenir |
+      | **section** | une partie nommée d'un fichier de programme : `.text` (code), `.rodata` (constantes), `.data` (variables globales) |
+      | **signé / non signé** (signed / unsigned) | selon qu'un motif de bits est lu comme pouvant être négatif (complément à deux) ou jamais négatif |
+      | **pile** (stack) | région de la mémoire pour les variables locales et les adresses de retour ; grandit vers les adresses basses |
+      | **cadre de pile** (stack frame) | la partie de la pile qui appartient à une fonction en cours d'exécution |
+      | **pointeur de pile (`rsp`)** (stack pointer) | registre qui contient l'adresse du sommet de la pile |
+      | **complément à deux** (two's complement) | la façon habituelle de stocker les nombres négatifs : -1 a tous ses bits à 1 (`0xffffffff` sur 32 bits) |
+      | **retour à zéro** (wrap-around) | un résultat trop grand pour le registre perd ses bits de poids fort, comme un compteur kilométrique qui repasse à zéro |
+
+  - name: "12. Erreurs courantes (Common mistakes)"
+    type: markdown
+    content: |
+      - **Lire de l'AT&T comme de l'Intel.** La présence de signes `%` signifie
+        que `-M intel` a été oublié et que chaque paire d'opérandes est
+        inversée.
+      - **Lire `mov a, b` comme « a va dans b ».** En syntaxe Intel, c'est le
+        **premier** opérande qui change : `mov eax, 5` signifie `eax = 5`.
+      - **Mélanger hexadécimal et décimal.** `0x10` vaut 16, pas 10. La plupart
+        des outils affichent de l'hexadécimal ; la plupart des programmes
+        demandent du décimal, sauf indication contraire. Convertir avec
+        `python3 -c 'print(0x10)'` ou `hex(16)`.
+      - **Oublier le retour à zéro.** Les calculs sur 32 bits ne gardent que
+        les 32 bits de poids faible. En Python, ajouter `& 0xffffffff` après
+        chaque étape, et pas seulement à la fin d'une soustraction.
+      - **Traiter `eax` et `rax` comme des registres différents.** C'est le même
+        registre sous deux noms. Écrire dans `eax` met aussi à zéro la moitié
+        haute de `rax`.
+      - **Lire le saut à l'envers.** Avec `-O0`, le saut **contourne** en
+        général le corps du `if` : sa condition est donc l'inverse de celle du
+        C. Se demander « quand ce saut quitte-t-il le chemin ? »
+      - **Ignorer la différence entre signé et non signé.** `jl`/`jg` traitent
+        les nombres comme signés, `jb`/`ja` comme non signés. -1 satisfait
+        `x < 5` en signé et ne le satisfait pas en non signé.
+      - **Se tromper d'une unité aux limites.** Le compilateur peut écrire
+        `x < 10` sous la forme « échec si `x > 9` ». Vérifier les valeurs
+        limites en lançant le programme.
+      - **Lire les octets dans le mauvais ordre.** Dans un affichage octet par
+        octet (`x/8xb`, `objdump -s`), les nombres de plusieurs octets sont en
+        petit-boutisme. Inverser des octets entiers (des paires de chiffres
+        hexadécimaux), jamais des chiffres isolés.
+      - **Croire que `lea` lit la mémoire.** `lea rax, [rbp-0x10]` place
+        l'**adresse** `rbp-0x10` dans `rax`. Seul un `mov` avec des crochets
+        lit la valeur.
+      - **Deviner l'ordre des arguments d'après l'ordre des `mov`.** C'est le
+        nom du registre qui donne la position (`rdi` 1er, `rsi` 2e, ...), pas
+        le `mov` qui est venu en premier.
+      - **Supposer qu'un registre survit à un `call`.** `rax`, `rdi`, `rsi`,
+        `rdx`, `rcx` et `r8` à `r11` peuvent tous être différents après.
+      - **Se perdre dans le code de mise en place.** Le `main` de chaque défi
+        commence par quelques appels qui n'ont rien à voir avec l'entrée
+        fournie (réglage des identifiants utilisateur, affichage de l'invite,
+        `fflush`). Aller directement au premier `scanf`.
+      - **Utiliser les nombres de la copie de quelqu'un d'autre.** Chaque défi
+        existe en plusieurs versions. Lire les nombres dans son propre binaire,
+        celui de `/challenge`.
+      - **Mal interpréter « la ligne à flèche » dans gdb.** Après `stepi`, la
+        ligne `=>` est l'instruction sur le point de s'exécuter. Son effet
+        n'est pas encore visible.
+      - **S'attendre à ce que `stepi` et `nexti` se comportent pareil sur un `call`.**
+        `stepi` entre dans la fonction ; `nexti` l'exécute en entier et
+        s'arrête sur la ligne suivante.
+
+  - name: "13. Et ensuite, et un aide-mémoire (Where to go next, and a cheat sheet)"
+    type: markdown
+    content: |
+      ## Aide-mémoire
+
+      ```
+      READ THE PROGRAM                     objdump -d -M intel /challenge/NAME | more     (search /<main>:)
+      ONE FUNCTION ONLY                    objdump -d -M intel --disassemble=main /challenge/NAME
+      READ ITS CONSTANT DATA               objdump -s -j .rodata /challenge/NAME
+      DEBUG IT                             gdb /challenge/NAME   then  break main / run / ni / si
+
+      INTEL SYNTAX                         mov DST, SRC            DST changes
+      SIZES                                BYTE 1  WORD 2  DWORD 4  QWORD 8
+      ARGUMENTS                            rdi rsi rdx rcx r8 r9   return value in rax
+      REGISTER NAMES                       rax / eax / ax / al     (writing eax zeroes the top of rax)
+      LOCALS                               [rbp-0x..]              return address at [rbp+0x8]
+      STACK                                grows down; push: rsp -= 8; pop: rsp += 8
+      SIGNED JUMPS                         jl jle jg jge
+      UNSIGNED JUMPS                       jb jbe ja jae           je / jne work for both
+      LOOP                                 a jump to a LOWER address
+      LITTLE-ENDIAN                        0x11223344 is stored as 44 33 22 11
+      32-BIT MATH IN PYTHON                (x + y) & 0xffffffff
+
+      GDB                                  x/8gx $rsp   x/4wx $rbp-0x10   x/s ADDR   x/5i $rip
+                                           p/x $rax   info registers   display/i $pc
+      ```
+
+      Python fait une très bonne calculatrice. `python3 -c "print(hex((0xfffffff0 + 0x20) & 0xffffffff))"`
+      affiche `0x10` : la somme est repartie de zéro, comme elle le ferait dans
+      un registre de 32 bits.
+
+      ## Pour aller plus loin (tout est gratuit)
+
+      - [pwn.college Computing 101](https://pwn.college/computing-101/) :
+        de l'assembleur par la pratique depuis le tout début, y compris l'ordre
+        des octets et la pile. Une bonne étape suivante après ce module.
+      - [Référence des instructions x86](https://www.felixcloutier.com/x86/) :
+        pour rechercher toute instruction inconnue.
+      - [Compiler Explorer](https://godbolt.org/) : taper du C à gauche, voir
+        l'assembleur à droite. Choisir « x86-64 gcc » et ajouter
+        `-O0 -masm=intel` dans les options du compilateur pour retrouver ce qui
+        est montré ici.
+      - [Beej's Quick Guide to GDB](https://beej.us/guide/bggdb/) : une
+        introduction à gdb courte et accessible.
+      - [OpenSecurityTraining2](https://p.ost2.fyi/) : des cours complets et
+        gratuits sur l'assembleur x86-64 et les débogueurs, pour approfondir.

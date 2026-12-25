@@ -1,0 +1,1 @@
+Le programme lit six nombres, les transmet dans un ordre mélangé à une fonction de vérification, et cette fonction les teste. Suivre quel nombre aboutit dans quel registre pour savoir à quoi s'applique chaque test.

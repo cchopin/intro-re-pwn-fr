@@ -1,0 +1,750 @@
+name: Shellcode
+description: |
+  Découvrir ce qu'est le shellcode, tester de petits programmes en code machine,
+  et rediriger un programme vulnérable vers un shellcode qu'on lui fournit.
+
+  Commencer par la ressource « Commencer ici » ci-dessous. Elle explique les
+  appels système, parcourt octet par octet un tout petit programme écrit à la
+  main, et traite des mauvais octets, de la mémoire exécutable, des programmes
+  setuid, et de la façon dont une adresse fuitée permet de sauter vers son propre
+  code. Ordre conseillé : shellcode-tester, puis ret2shellcode-64.
+challenges:
+  - id: shellcode-tester
+    name: "Tester du shellcode (Test Shellcode)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: shellcode
+      challenge: shellcode-tester
+  - id: ret2shellcode-64
+    name: "Retour vers du shellcode (Return to Shellcode)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: shellcode
+      challenge: ret2shellcode-64
+resources:
+  - name: "Commencer ici : de quoi parle ce module"
+    type: markdown
+    content: |
+      Le **shellcode** est un petit morceau de code machine que l'on fournit
+      soi-même, sous forme d'octets bruts, et qu'un programme exécute ensuite
+      comme s'il s'agissait de ses propres instructions. Le nom vient de
+      l'objectif classique : faire démarrer un shell au programme.
+
+      Jusqu'ici, on a lu du code écrit par quelqu'un d'autre. Ici, c'est soi qui
+      écrit le code. C'est important pour l'exploitation car beaucoup de bogues
+      mémoire se terminent par « le CPU saute à une adresse choisie par
+      l'attaquant ». Si on peut aussi placer des octets à cette adresse, ces
+      octets peuvent faire tout ce que le programme a le droit de faire, par
+      exemple lire un fichier que seul root peut lire.
+
+      Au programme de ce module :
+
+      1. Comprendre comment un programme demande des choses à Linux (un **appel
+         système**).
+      2. Écrire à la main un tout petit programme qui affiche un message, et
+         regarder ses octets.
+      3. Assembler du code depuis Python avec pwntools, et voir pourquoi certains
+         octets sont « mauvais ».
+      4. Comprendre pourquoi le code ne peut s'exécuter que depuis de la mémoire
+         **exécutable** (NX).
+      5. Comprendre pourquoi le shell d'un programme setuid abandonne ses
+         pouvoirs root, et comment y remédier.
+      6. Comprendre comment une adresse fuitée permet de sauter à nouveau dans
+         ses propres octets.
+
+      On met ensuite tout cela en pratique : `shellcode-tester` exécute les
+      octets qu'on lui donne, et `ret2shellcode-64` demande de faire exécuter
+      ses octets au moyen d'un débordement de buffer (buffer overflow).
+
+      Prérequis : le module Bases de l'assembleur (Assembly Basics) (registres,
+      `mov`, ordre des octets en petit-boutisme) et le défi « Retour vers win()
+      en 64 bits (64-bit Return to win()) » du module Premier bogue mémoire
+      (Your First Memory Bug) (écraser une adresse de retour sauvegardée).
+
+  - name: "Appels système, registres et code machine"
+    type: markdown
+    content: |
+      ### Le code machine n'est que des octets
+      Le CPU ne lit pas de texte en assembleur. Il lit des octets. Un
+      **assembleur** transforme un texte comme `mov eax, 1` en octets comme
+      `b8 01 00 00 00`. Un **désassembleur** (`objdump`, gdb, `disasm` de
+      pwntools) fait l'inverse. Le shellcode, ce sont ces octets, écrits quelque
+      part en mémoire, puis exécutés.
+
+      ```
+      assembly text           assembler          bytes in memory
+      mov eax, 1      ------------------------>  b8 01 00 00 00
+      syscall         ------------------------>  0f 05
+      ```
+
+      ### Appels système
+      Un programme ne peut pas toucher aux fichiers, à l'écran ou à d'autres
+      programmes par lui-même. Il demande au **noyau (kernel)** (le cœur du
+      système d'exploitation) de le faire. Cette demande est un **appel système**
+      (« syscall »). Des fonctions C comme `write()`, `open()` et `exit()` sont
+      de fines enveloppes autour des appels système. Le shellcode n'a en général
+      pas de bibliothèque C à appeler, il effectue donc les appels système
+      directement.
+
+      Sous Linux x86-64, un appel système fonctionne ainsi :
+
+      ```
+        register   what goes in it
+        --------   -----------------------------------------
+        rax        the syscall NUMBER (which service you want)
+        rdi        argument 1
+        rsi        argument 2
+        rdx        argument 3
+        r10        argument 4   (note: r10, not rcx)
+        r8, r9     arguments 5 and 6
+
+        then run the instruction:  syscall
+
+        afterwards:
+        rax        the return value (a negative number means an error)
+        rcx, r11   overwritten by the CPU, do not rely on them
+      ```
+
+      Numéros utilisés dans ce module (la liste complète se trouve dans le
+      fichier source de Linux `arch/x86/entry/syscalls/syscall_64.tbl`). Dans
+      l'espace de travail, `pwn constgrep -c amd64 SYS_setreuid` permet d'en
+      chercher un. Conserver le `-c amd64` : sans lui, pwntools répond pour le
+      x86 32 bits, où les numéros diffèrent.
+
+      ```
+        number  name       C prototype (simplified)
+        ------  --------   -----------------------------------------------
+           0    read       read(int fd, void *buf, size_t count)
+           1    write      write(int fd, const void *buf, size_t count)
+           2    open       open(const char *path, int flags)
+          59    execve     execve(const char *path, char **argv, char **envp)
+          60    exit       exit(int status)
+         107    geteuid    geteuid(void)
+         113    setreuid   setreuid(uid_t ruid, uid_t euid)
+      ```
+
+      Un **descripteur de fichier** (« fd ») est un petit nombre qui désigne un
+      fichier ouvert. Chaque programme en démarre avec trois : `0` = entrée
+      standard, `1` = sortie standard, `2` = erreur standard. `open()` en renvoie
+      un nouveau (en général `3`).
+
+      ### Un registre, plusieurs noms
+      `eax` correspond aux 32 bits de poids faible de `rax` ; `al`, aux 8 bits de
+      poids faible. Écrire dans un registre de 32 bits (`mov eax, 1`) efface les
+      32 bits de poids fort de `rax`, si bien que `mov eax, 1` met la totalité de
+      `rax` à 1 avec une instruction plus courte.
+
+      ```
+        rax  [ 63 ............ 32 | 31 ...... 8 | 7 .. 0 ]
+        eax                       [ 31 ................0 ]
+        al                                      [ 7 .. 0 ]
+      ```
+
+      ### Le shellcode ne sait pas où il se trouve
+      Un programme normal sait où sont ses données, car l'éditeur de liens les a
+      placées. Le shellcode, lui, est copié à une adresse qu'on ne connaît
+      peut-être pas à l'avance. Il trouve donc ses données **par rapport à
+      lui-même** (`lea rsi, [rip + label]`, où `rip` est l'adresse de
+      l'instruction suivante), ou bien il construit les données sur la pile avec
+      `push` puis utilise `rsp` comme adresse. Les deux méthodes apparaissent
+      ci-dessous.
+
+  - name: "Exemple détaillé : un programme de 42 octets qui affiche un message"
+    type: markdown
+    content: |
+      Ce programme-jouet ne fait pas partie des défis. Il appelle
+      `write(1, "hi there\n", 9)` puis `exit(0)`, en n'utilisant que des appels
+      système. L'enregistrer sous le nom `hello.s` :
+
+      ```
+      # hello.s -- write(1, msg, 9) then exit(0), using only system calls.
+      .intel_syntax noprefix
+      .global _start
+      _start:
+          mov  eax, 1              # syscall number 1 = write
+          mov  edi, 1              # arg 1: fd 1 = standard output
+          lea  rsi, [rip + msg]    # arg 2: address of the bytes to print
+          mov  edx, 9              # arg 3: how many bytes
+          syscall
+          mov  eax, 60             # syscall number 60 = exit
+          xor  edi, edi            # arg 1: exit status 0
+          syscall
+      msg:
+          .ascii "hi there\n"
+      ```
+
+      `xor edi, edi` met `edi` à 0 (toute valeur XOR elle-même donne 0). `_start`
+      est le point de départ d'un programme lorsqu'il n'y a pas de `main` C.
+
+      ### Compiler et lancer
+      ```
+      $ as hello.s -o hello.o      # assemble: text -> machine code
+      $ ld hello.o -o hello        # link: make a runnable program
+      $ ./hello
+      hi there
+      ```
+
+      ### Observer les appels système se produire
+      `strace` affiche chaque appel système effectué par un programme :
+
+      ```
+      $ strace ./hello
+      execve("./hello", ["./hello"], 0x7ffed4b0f620 /* 11 vars */) = 0
+      write(1, "hi there\n", 9hi there
+      )               = 9
+      exit(0)                                 = ?
+      +++ exited with 0 +++
+      ```
+
+      La première ligne, c'est le shell qui démarre le programme. Viennent
+      ensuite exactement nos deux appels système. `= 9` est la valeur de retour
+      de `write` (9 octets écrits). Le message lui-même se mélange à la ligne de
+      strace parce que les deux écrivent sur le même terminal.
+
+      ### Regarder les octets
+      ```
+      $ objdump -d -M intel hello
+      0000000000401000 <_start>:
+        401000:  b8 01 00 00 00         mov    eax,0x1
+        401005:  bf 01 00 00 00         mov    edi,0x1
+        40100a:  48 8d 35 10 00 00 00   lea    rsi,[rip+0x10]        # 401021 <msg>
+        401011:  ba 09 00 00 00         mov    edx,0x9
+        401016:  0f 05                  syscall
+        401018:  b8 3c 00 00 00         mov    eax,0x3c
+        40101d:  31 ff                  xor    edi,edi
+        40101f:  0f 05                  syscall
+
+      0000000000401021 <msg>:
+        401021:  68 69 20 74 68         push   0x68742069
+        401026:  65 72 65               gs jb  40108e <msg+0x6d>
+        401029:  0a                     .byte 0xa
+      ```
+
+      Ligne par ligne :
+
+      - `b8 01 00 00 00` correspond à `mov eax, 1`. `b8` signifie « placer un
+        nombre de 4 octets dans `eax` » ; le nombre suit en ordre petit-boutiste :
+        `01 00 00 00` = 1.
+      - `0x3c` vaut 60 en hexadécimal : le numéro de l'appel système `exit`.
+      - `lea rsi,[rip+0x10]` : pendant l'exécution de cette instruction, `rip`
+        contient déjà l'adresse de l'instruction *suivante*, `0x401011`. Plus
+        `0x10`, cela donne `0x401021`, c'est-à-dire `msg`. objdump effectue cette
+        addition dans le commentaire. Comme la distance est relative,
+        ce code fonctionne où qu'il soit copié.
+      - `0f 05` correspond à `syscall`.
+      - Sous `<msg>`, objdump tente de lire notre **texte** comme des
+        instructions et affiche n'importe quoi (`push`, `gs jb`). Les octets
+        `68 69 20 74 ...` sont en réalité les lettres `h i (espace) t ...`, et
+        `0a` est le saut de ligne. Un désassembleur ne sait pas distinguer le
+        code des données ; il faut le faire soi-même.
+
+      Le programme entier fait 33 octets de code plus 9 octets de texte : 42
+      octets.
+
+      ### Vérifier les registres juste avant l'appel système (gdb)
+      ```
+      (gdb) break *0x401016
+      (gdb) run
+      Breakpoint 1, 0x0000000000401016 in _start ()
+      (gdb) info registers rax rdi rsi rdx rip
+      rax            0x1                 1
+      rdi            0x1                 1
+      rsi            0x401021            4198433
+      rdx            0x9                 9
+      rip            0x401016            0x401016 <_start+22>
+      (gdb) x/s $rsi
+      0x401021 <msg>: "hi there\n"
+      (gdb) x/9xb $rsi
+      0x401021 <msg>: 0x68    0x69    0x20    0x74    0x68    0x65    0x72    0x65
+      0x401029 <msg+8>:       0x0a
+      ```
+
+      `break *0x401016` arrête *à* l'instruction `syscall`, avant son exécution.
+      `rax` = 1 (write), `rdi` = 1 (stdout), `rsi` pointe sur le texte, `rdx` =
+      9. C'est la vérification la plus utile quand un shellcode se comporte mal :
+      s'arrêter sur le `syscall` et lire les quatre registres.
+
+      ### La même chose depuis Python, avec pwntools
+      **pwntools** est une bibliothèque Python pour l'exploitation (installée
+      dans l'espace de travail). `asm()` assemble du texte en octets ; `disasm()`
+      fait l'inverse.
+
+      ```python
+      from pwn import *
+      context.arch = "amd64"          # tell pwntools which CPU: 64-bit x86
+      sc = asm(r"""
+          mov  eax, 1
+          mov  edi, 1
+          lea  rsi, [rip + msg]
+          mov  edx, 9
+          syscall
+          mov  eax, 60
+          xor  edi, edi
+          syscall
+      msg:
+          .ascii "hi there\n"
+      """)
+      print(len(sc))
+      print(sc.hex())
+      ```
+      ```
+      42
+      b801000000bf01000000488d3510000000ba090000000f05b83c00000031ff0f0568692074686572650a
+      ```
+
+      Les 42 mêmes octets que ceux affichés par objdump. Pour exécuter des octets
+      bruts et voir ce qu'ils font, pwntools peut les emballer dans un tout petit
+      programme : `make_elf(sc, extract=False)` renvoie un chemin de fichier que
+      l'on peut lancer avec `process(path)`. Pour ce programme-jouet, il a affiché
+      `b'hi there\n'` et s'est terminé avec le code 0.
+
+      Depuis le shell, `pwn asm` et `pwn disasm` permettent de faire des essais
+      rapides :
+
+      ```
+      $ pwn asm -c amd64 -f hex "mov eax, 1; syscall"
+      b8010000000f05
+      $ pwn disasm -c amd64 b8010000000f05
+         0:   b8 01 00 00 00          mov    eax, 0x1
+         5:   0f 05                   syscall
+      ```
+
+      ### shellcraft : des morceaux tout prêts
+      `shellcraft` génère du texte en assembleur pour les tâches courantes.
+      Toujours **l'afficher et le lire** avant de l'utiliser :
+
+      ```python
+      print(shellcraft.echo("hi there\n"))
+      ```
+      ```
+          /* push b'hi there\n' */
+          push 0xb
+          dec byte ptr [rsp]
+          mov rax, 0x6572656874206968
+          push rax
+          /* call write('1', 'rsp', 9) */
+          push SYS_write /* 1 */
+          pop rax
+          push (1) /* 1 */
+          pop rdi
+          push 9
+          pop rdx
+          mov rsi, rsp
+          syscall
+      ```
+
+      Cette version construit le texte **sur la pile** au lieu de le stocker
+      après le code : `push rax` place les 8 lettres « hi there » sur la pile
+      (écrites en petit-boutisme, elles se lisent donc à l'envers dans le nombre),
+      et `rsi = rsp` pointe dessus. Remarquer l'étrange `push 0xb` /
+      `dec byte ptr [rsp]` : cela empile 11 puis soustrait 1 pour obtenir 10, le
+      saut de ligne. La leçon suivante explique pourquoi on évite d'écrire `0a`
+      directement. `asm(shellcraft.echo("hi there\n") + shellcraft.exit(0))` fait
+      37 octets et affiche aussi `hi there`.
+
+      Autres modèles que l'on rencontrera : `shellcraft.cat(path)` (ouvrir + lire
+      + écrire un fichier), `shellcraft.sh()` (lancer `/bin/sh` avec `execve`) et
+      `shellcraft.setreuid()` (expliqué plus bas).
+
+  - name: "Mauvais octets : saut de ligne et NUL"
+    type: markdown
+    content: |
+      Le shellcode doit entrer dans le programme par une fonction de saisie, et
+      beaucoup de fonctions de saisie **s'arrêtent prématurément** sur certains
+      octets :
+
+      ```
+        input function       stops at                     so this byte is "bad"
+        -----------------    --------------------------   ---------------------
+        fgets, gets          newline 0x0a (end of line)   0x0a
+        scanf("%s")          any whitespace               0x09 0x0a 0x0b 0x0c 0x0d 0x20
+        strcpy, strcat       NUL 0x00 (end of string)     0x00
+        read                 nothing (counts bytes)       none, unless the program checks
+      ```
+
+      Un **mauvais octet** est un octet qui tronque la saisie ou que le programme
+      refuse. Tout ce qui le suit n'arrive jamais, si bien que le CPU exécute la
+      moitié du code puis des déchets. Certains programmes examinent aussi les
+      octets eux-mêmes et rejettent une saisie contenant une valeur interdite.
+
+      ### Les trouver
+      Le programme-jouet hello de l'exemple détaillé contient les deux sortes :
+
+      ```python
+      >>> b"\x0a" in sc, b"\x00" in sc
+      (True, True)
+      >>> sc.index(b"\x0a")
+      41
+      ```
+
+      L'octet 41 est le saut de ligne à la fin du texte. Les NUL proviennent des
+      nombres de 4 octets : `mov edx, 9` s'écrit `ba 09 00 00 00`, trois octets
+      nuls.
+
+      ### Les supprimer en écrivant la même chose autrement
+      Beaucoup d'instructions ont plusieurs encodages. Mesures réelles :
+
+      ```
+        instruction                   bytes              bad bytes?
+        ---------------------------   ----------------   ---------------
+        mov eax, 1                    b8 01 00 00 00     NUL x3
+        xor eax, eax; inc eax         31 c0 ff c0        none
+        mov eax, 60                   b8 3c 00 00 00     NUL x3
+        push 60; pop rax              6a 3c 58           none
+        mov edx, 10                   ba 0a 00 00 00     newline and NUL
+        push 10; pop rdx              6a 0a 5a           newline
+        push 9; pop rdx; inc edx      6a 09 5a ff c2     none
+      ```
+
+      Le `push` d'un petit nombre utilise une forme sur 1 octet (`6a XX`), ce qui
+      évite les zéros. Si le nombre *lui-même* est un mauvais octet, le construire
+      à partir d'un voisin (empiler 9 puis ajouter 1, ou empiler 11 puis
+      soustraire 1, comme l'a fait `shellcraft.echo`). La même astuce fonctionne
+      pour le texte : l'empiler avec un octet différent puis corriger cet octet
+      ensuite.
+
+      Vérifier chaque payload avant de l'envoyer :
+
+      ```python
+      assert b"\x0a" not in sc, sc.hex()
+      ```
+
+      Une **adresse** fuitée peut elle aussi contenir un mauvais octet, et
+      celui-là ne se choisit pas. Si l'adresse d'une exécution en contient un,
+      relancer le programme : l'adresse change à chaque exécution.
+
+  - name: "Mémoire exécutable et NX"
+    type: markdown
+    content: |
+      Chaque page de mémoire (un bloc de 4096 octets) possède trois bits de
+      permission : lecture (**r**ead), écriture (**w**rite), exécution
+      (e**x**ecute). Le CPU refuse d'exécuter des instructions depuis une page
+      sans `x`. Cette règle, c'est **NX** (« no-execute »). Si l'on saute dans
+      une page non exécutable, le programme plante avec une erreur de
+      segmentation dès la toute première instruction, avant que le code ne fasse
+      quoi que ce soit.
+
+      Le shellcode a besoin de mémoire **à la fois accessible en écriture** (pour
+      pouvoir y déposer ses octets) **et exécutable** (pour qu'ils puissent
+      s'exécuter). Les programmes normaux évitent d'avoir une telle mémoire ; un
+      exploit a donc besoin de l'une de ces situations :
+
+      ```
+        how memory becomes writable + executable     example
+        -----------------------------------------    ---------------------------------
+        program asks for it with mmap(PROT_EXEC)     a "tester" that runs your input
+        program built with -z execstack              the stack becomes rwx
+        (in later courses) a syscall that changes    mprotect(), called by ROP
+        permissions
+      ```
+
+      ### Le constater soi-même
+      Le même programme-jouet (`leak.c`, ci-dessous) compilé de deux façons :
+
+      ```
+      $ gcc leak.c -o leak
+      $ gcc -fno-stack-protector -no-pie -z execstack leak.c -o leak-execstack
+      ```
+
+      `readelf -lW` affiche une ligne d'en-tête qui indique au chargeur comment
+      mettre en place la pile :
+
+      ```
+      leak:            GNU_STACK ... RW  0x10
+      leak-execstack:  GNU_STACK ... RWE 0x10
+      ```
+
+      `checksec` en fait le résumé (autres colonnes tronquées) :
+
+      ```
+      leak:            Full RELRO      Canary found      NX enabled    PIE enabled
+      leak-execstack:  Partial RELRO   No canary found   NX disabled   No PIE
+      ```
+
+      Et à l'intérieur d'un programme en cours d'exécution, `info proc mappings`
+      de gdb (sous pwndbg : `vmmap`) montre les vraies permissions de la pile
+      (seule la ligne `[stack]` de chaque programme est affichée, étiquetée avec
+      le nom du programme) :
+
+      ```
+      leak            0x7ffdccfbf000  0x7ffdccfe0000  0x21000  0x0  rw-p  [stack]
+      leak-execstack  0x7ffd9a040000  0x7ffd9a061000  0x21000  0x0  rwxp  [stack]
+      ```
+
+      Colonnes : adresse de début, adresse de fin, taille, décalage dans le
+      fichier, permissions (`p` signifie privé à ce processus), et à quoi
+      appartient la mémoire. `rwxp` est ce que l'on veut voir là où se trouvera
+      le shellcode.
+
+  - name: "Programmes setuid : pourquoi le shell abandonne root, et comment y remédier"
+    type: markdown
+    content: |
+      Un programme **setuid** s'exécute avec les privilèges du *propriétaire* du
+      fichier, et non de la personne qui l'a lancé. `ls -l` affiche un `s` à la
+      place du `x` du propriétaire : `-rwsr-xr-x 1 root root ... uids`. Les défis
+      présentés ici sont setuid root, ce qui leur permet de lire `/flag`.
+
+      Un processus porte deux identifiants d'utilisateur :
+
+      ```
+        real uid       who started the program         (you, e.g. 1000)
+        effective uid  whose permissions are checked    (root = 0, for setuid root)
+      ```
+
+      L'ouverture d'un fichier vérifie l'uid **effectif**, donc un shellcode qui
+      ouvre, lit et écrit `/flag` fonctionne tel quel. Mais les shells (`bash`, et
+      `dash`, qui est `/bin/sh` sur Ubuntu) se protègent : quand ils démarrent et
+      que les deux identifiants diffèrent, ils **remettent l'uid effectif à la
+      valeur de l'uid réel**. Le nouveau shell, c'est soi, pas root.
+
+      ### Mesuré avec un programme-jouet (pas un défi)
+      ```c
+      /* uids.c -- show real vs effective user id, then start a shell command. */
+      #include <stdio.h>
+      #include <stdlib.h>
+      #include <unistd.h>
+      int main(int argc, char **argv) {
+          printf("before: real uid=%d  effective uid=%d\n", getuid(), geteuid());
+          if (argc > 1)                       /* any argument: fix the ids first */
+              setreuid(geteuid(), -1);
+          printf("now:    real uid=%d  effective uid=%d\n", getuid(), geteuid());
+          fflush(stdout);
+          execl("/bin/sh", "sh", "-c", "id", (char *)NULL);
+          return 1;
+      }
+      ```
+
+      Installé en setuid root et lancé par un utilisateur normal (uid 1000) :
+
+      ```
+      $ uids
+      before: real uid=1000  effective uid=0
+      now:    real uid=1000  effective uid=0
+      uid=1000(hacker) gid=1000(hacker) groups=1000(hacker)
+
+      $ uids fix
+      before: real uid=1000  effective uid=0
+      now:    real uid=0  effective uid=0
+      uid=0(root) gid=1000(hacker) groups=1000(hacker)
+      ```
+
+      Sans la correction, l'`id` du shell indique uid 1000 : root a disparu. Avec
+      `setreuid(geteuid(), -1)` d'abord, les deux identifiants valent 0 et le
+      shell conserve root.
+
+      `setreuid(ruid, euid)` fixe l'uid réel et l'uid effectif ; `-1` signifie
+      « laisser celui-ci inchangé ». Ainsi, `setreuid(geteuid(), -1)` recopie
+      l'uid effectif (0) dans l'uid réel. En shellcode, cela fait deux appels
+      système : `geteuid` (107), dont le résultat revient dans `rax`, puis
+      `setreuid` (113) avec ce résultat comme argument 1. `shellcraft.setreuid()`
+      sans argument génère tout cela ; l'afficher et le lire.
+
+      On n'en a besoin que lorsque le shellcode **démarre un shell ou un autre
+      programme**. Un shellcode qui lit directement un fichier n'en a pas besoin.
+
+  - name: "Utiliser une adresse fuitée pour sauter vers son code"
+    type: markdown
+    content: |
+      Dans « Retour vers win() (Return to win()) », on écrasait l'adresse de
+      retour sauvegardée d'une fonction avec l'adresse de `win()`. Cette fois, la
+      cible, ce sont **ses propres octets**, placés dans le buffer qu'on a fait
+      déborder. Imaginer le cadre de pile (les adresses croissent vers le bas sur
+      la page, comme dans gdb) :
+
+      ```
+        lower addresses
+        +---------------------------+  <- buf starts here
+        |  buf                      |
+        |  (the local array)        |
+        |                           |
+        +---------------------------+
+        |  saved rbp      (8 bytes) |
+        +---------------------------+
+        |  return address (8 bytes) |  <- `ret` jumps to whatever is stored here
+        +---------------------------+
+        higher addresses
+      ```
+
+      En écrivant trop dans `buf`, on peut le remplir ainsi :
+
+      ```
+        +---------------------------+  <- buf starts here  (= address A)
+        |  your shellcode           |
+        |  padding (any bytes)      |
+        +---------------------------+
+        |  padding                  |
+        +---------------------------+
+        |  A, as 8 bytes            |  -> `ret` jumps back up to your shellcode
+        +---------------------------+
+      ```
+
+      Trois conditions doivent être réunies :
+
+      1. La pile doit être exécutable (leçon précédente).
+      2. Il faut connaître la **distance** entre le début de `buf` et l'adresse
+         de retour. Elle est fixe pour un programme donné ; la mesurer avec
+         `cyclic()` / `cyclic_find()` comme dans le module sur les bogues mémoire.
+      3. Il faut connaître **A**, l'adresse de `buf`. C'est le point difficile.
+
+      ### Pourquoi une fuite est nécessaire
+      L'**ASLR** (address space layout randomization) place la pile à une adresse
+      aléatoire à chaque exécution. Le programme-jouet `leak.c` (pas un défi) :
+
+      ```c
+      #include <stdio.h>
+      int main(void) {
+          char buf[32];
+          printf("buf is at %p\n", (void *)buf);
+          return 0;
+      }
+      ```
+      ```
+      $ ./leak; ./leak; ./leak
+      buf is at 0x7ffc19fd9ad0
+      buf is at 0x7fff7fbb8370
+      buf is at 0x7ffe1ff7a630
+      ```
+
+      Une adresse différente à chaque fois : un nombre vu lors d'une exécution est
+      donc inutile à la suivante. Une **fuite (leak)**, c'est le programme qui
+      révèle une adresse pendant qu'il tourne. L'exploit doit lire la fuite et
+      construire le payload **dans la même exécution**, avant de l'envoyer.
+      pwntools fait cela en quelques lignes :
+
+      ```python
+      from pwn import *
+      context.log_level = "error"       # hide pwntools' own status messages
+      p = process("./leak")
+      line = p.recvline()               # b'buf is at 0x7ffc5e5bd820\n'
+      addr = int(line.split()[-1], 16)  # last word, read as base 16
+      print(hex(addr))
+      print(p64(addr).hex(" "))
+      ```
+      ```
+      0x7ffc5e5bd820
+      20 d8 5b 5e fc 7f 00 00
+      ```
+
+      `p64()` transforme un nombre en les 8 octets que le CPU attend en mémoire :
+      petit-boutisme, octet de poids faible en premier. Noter les deux octets
+      `00` à la fin : les adresses de pile sous Linux x86-64 en ont toutes. C'est
+      sans problème pour `fgets` et `read`, mais un débordement via `strcpy`
+      s'arrêterait au premier.
+
+      Placer le shellcode au **début** du buffer. Quand le code s'exécute, `rsp`
+      pointe juste au-dessus de l'adresse de retour écrasée, et chaque `push` le
+      fait descendre, vers la fin du buffer. Une longue suite de `push` peut
+      écraser les derniers octets de son propre shellcode. Commencer à l'adresse
+      la plus basse laisse le plus de place.
+
+  - name: "Comment lire la sortie des outils"
+    type: markdown
+    content: |
+      ### `objdump -d -M intel`
+      ```
+        401011:  ba 09 00 00 00         mov    edx,0x9
+        ^^^^^^   ^^^^^^^^^^^^^^         ^^^^^^^^^^^^^^
+        address  the instruction's       the instruction, in Intel syntax
+                 bytes, in memory order  (destination first, then source)
+      ```
+      `-M intel` choisit la syntaxe Intel (celle employée dans ce dojo). Sans
+      elle, on obtient la syntaxe AT&T, où l'ordre est inversé et où les registres
+      commencent par `%`.
+
+      ### `disasm()` de pwntools
+      Les trois mêmes colonnes, mais les adresses commencent à 0 : ce sont des
+      **décalages** depuis le début des octets, car pwntools ne sait pas où ils
+      seront chargés.
+
+      ### gdb
+      - `info registers rax rdi rsi rdx` : la valeur en hexa, puis en décimal.
+      - `x/s ADDR` : affiche la mémoire à ADDR comme une chaîne de caractères.
+      - `x/9xb ADDR` : affiche 9 unités, en he**x**a, chacune étant un octet
+        (**b**yte).
+      - `x/8gx $rsp` : affiche 8 unités géantes (**g**iant, de 8 octets) en hexa,
+        à partir du pointeur de pile. Chaque valeur de 8 octets est affichée comme
+        un nombre, ses octets apparaissent donc en ordre inverse (petit-boutiste)
+        par rapport à `x/xb`.
+      - `x/10i $rip` : affiche les 10 prochaines instructions (**i**nstructions).
+        À utiliser sur l'adresse du shellcode pour vérifier qu'il est arrivé
+        intact.
+      - `break *ADDR` : arrête quand le CPU atteint cette adresse exacte. Le `*`
+        signifie « une adresse », pas un nom de fonction.
+      - `stepi` (`si`) : exécute exactement une instruction.
+
+      ### strace
+      Chaque ligne est de la forme `nom_du_syscall(arguments) = valeur de retour`.
+      Une valeur de retour de `-1 ENOENT (No such file or directory)` signifie
+      qu'il a échoué, et en donne la raison. Si le shellcode n'affiche rien,
+      lancer le programme sous `strace` : on voit quel appel système s'est
+      exécuté, avec quels arguments, et s'il a échoué.
+
+  - name: "Glossaire, erreurs courantes, pour aller plus loin"
+    type: markdown
+    content: |
+      ### Glossaire
+      - **Shellcode** : code machine que l'on fournit sous forme d'octets bruts, et qu'un programme exécute ensuite.
+      - **Code machine** : les octets que le CPU exécute.
+      - **Assembleur / désassembleur** : outils qui convertissent du texte en assembleur en octets, et inversement.
+      - **Noyau (kernel)** : le cœur du système d'exploitation ; il gère les fichiers, la mémoire et les processus.
+      - **Appel système (syscall)** : une demande d'un programme au noyau. Sous Linux x86-64 : numéro dans `rax`, arguments dans `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`, puis l'instruction `syscall`.
+      - **Descripteur de fichier (fd)** : un petit nombre qui désigne un fichier ouvert. 0 = stdin, 1 = stdout, 2 = stderr.
+      - **pwntools** : une bibliothèque Python pour l'exploitation. `asm`, `disasm`, `shellcraft`, `p64`, `process`, `cyclic`.
+      - **shellcraft** : la partie de pwntools qui écrit de l'assembleur pour les tâches courantes.
+      - **Code indépendant de la position** : code qui fonctionne à n'importe quelle adresse car il trouve ses données par rapport à lui-même (`rip`) ou sur la pile (`rsp`).
+      - **Mauvais octet** : un octet qui arrête ou est rejeté par le chemin de saisie (souvent le saut de ligne `0x0a` ou le NUL `0x00`).
+      - **NUL** : l'octet nul, `0x00`. Il termine une chaîne C.
+      - **Page** : un bloc de mémoire de 4096 octets avec ses propres permissions lecture/écriture/exécution.
+      - **NX** : « no-execute » ; le CPU refuse d'exécuter du code depuis une page sans permission d'exécution.
+      - **RWX** : mémoire qui est à la fois accessible en lecture, en écriture et exécutable.
+      - **mmap** : l'appel système par lequel un programme demande de la nouvelle mémoire avec des permissions choisies.
+      - **Setuid** : une permission de fichier qui fait s'exécuter un programme avec les privilèges de son propriétaire.
+      - **uid réel / effectif** : qui a démarré le processus / de qui les permissions sont vérifiées.
+      - **setreuid** : appel système qui fixe l'uid réel et l'uid effectif ; `-1` en laisse un inchangé.
+      - **execve** : appel système qui remplace le programme courant par un autre, par exemple `/bin/sh`.
+      - **Adresse de retour sauvegardée** : l'adresse vers laquelle saute le `ret` d'une fonction, stockée sur la pile.
+      - **ASLR** : le noyau place la pile (et le reste) à une adresse aléatoire à chaque exécution.
+      - **Fuite (leak)** : un programme qui révèle une valeur, par exemple une adresse, que l'on n'était pas censé voir.
+      - **ret2shellcode** : écraser une adresse de retour pour que le `ret` saute dans un shellcode qu'on a placé.
+      - **Petit-boutisme (little-endian)** : octet de poids faible stocké en premier. `0x401021` en mémoire s'écrit `21 10 40 00 ...`.
+
+      ### Erreurs courantes
+      - **Oublier `context.arch = "amd64"`.** pwntools assemble alors pour le x86
+        32 bits, et les octets sont faux pour cette machine.
+      - **Taper le shellcode au clavier.** Les frappes deviennent le code. Écrire
+        les octets dans un fichier, ou les envoyer depuis Python.
+      - **Envoyer du texte au lieu d'octets.** `"\x90"` dans un `echo` de shell ou
+        une `str` Python n'est pas la même chose que l'octet `0x90`. En Python,
+        utiliser des `bytes` (`b"..."`, `asm(...)`), et écrire les fichiers avec
+        `open(..., "wb")`.
+      - **Ne pas vérifier les mauvais octets.** Ajouter un `assert` pour chacun
+        avant l'envoi.
+      - **Utiliser un modèle shellcraft sans le lire.** L'afficher d'abord ; on
+        est responsable de chaque octet.
+      - **Oublier `setreuid` avant un shell** dans un programme setuid. Le shell
+        s'exécute avec son propre uid, et `cat /flag` répond « Permission
+        denied ».
+      - **Réutiliser une adresse d'une exécution précédente.** Avec l'ASLR, lire
+        la fuite dans la même exécution que celle qui envoie le payload.
+      - **Écrire l'adresse dans le mauvais ordre des octets.** Utiliser
+        `p64(addr)`.
+      - **Un long shellcode qui s'écrase lui-même** avec `push` (voir la leçon sur
+        la fuite). Le garder court et au début du buffer.
+      - **Déboguer au jugé.** S'arrêter sur le `syscall` dans gdb et lire `rax`,
+        `rdi`, `rsi`, `rdx`, ou lancer le programme sous `strace`.
+
+      ### Pour aller plus loin
+      - [pwn.college : Shellcode Injection](https://pwn.college/) (gratuit ; les
+        dojos d'introduction couvrent les mêmes idées beaucoup plus en
+        profondeur).
+      - [Table des appels système Linux x86-64 (docs Chromium OS)](https://chromium.googlesource.com/chromiumos/docs/+/master/constants/syscalls.md#x86_64-64_bit) liste chaque numéro d'appel système et ses registres d'arguments.
+      - `man 2 write`, `man 2 open`, `man 2 setreuid`, `man 2 execve` : les pages
+        de manuel de chaque appel système.
+      - Les liens pwntools de la ressource suivante.
+
+  - name: Pwntools Shellcraft
+    type: markdown
+    content: |
+      - [Documentation de pwnlib.shellcraft](https://docs.pwntools.com/en/latest/shellcraft.html) : modèles de shellcode tout prêts ; les assembler avec `asm()`.
+      - [Documentation de pwnlib.asm](https://docs.pwntools.com/en/latest/asm.html) : assembler et désassembler du code machine depuis Python.
+      - [Shellcode en C (ired.team)](https://www.ired.team/offensive-security/code-injection-process-injection/writing-and-compiling-shellcode-in-c) : comment un shellcode brut est écrit et extrait depuis de l'assembleur.

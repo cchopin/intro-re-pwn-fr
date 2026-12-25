@@ -1,0 +1,514 @@
+name: "Échauffement en C (C Warmup)"
+description: |
+  S'exercer aux aspects du C qui apparaissent dans les défis ultérieurs : types,
+  pointeurs, chaînes de caractères et mémoire.
+
+  Ces défis fonctionnent à l'envers par rapport au reste du dojo : **on écrit un
+  petit programme en C et le défi le corrige.** Lancer un défi sans argument pour
+  lire le travail demandé, puis compiler et soumettre :
+
+  ```
+  /challenge/c-compile
+  nano ~/solution.c
+  gcc ~/solution.c -o ~/solution
+  /challenge/c-compile ~/solution
+  ```
+
+  Chaque défi teste le programme sur des entrées choisies au hasard : taper les
+  réponses en dur ne fonctionnera donc pas. Ordre conseillé : c-compile, c-types,
+  c-pointers, c-strings, c-memory.
+challenges:
+  - id: c-compile
+    name: "Compiler un programme C (Compile a C Program)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: c-warmup
+      challenge: c-compile
+  - id: c-types
+    name: "Types en C (C Types)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: c-warmup
+      challenge: c-types
+  - id: c-pointers
+    name: "Pointeurs (Pointers)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: c-warmup
+      challenge: c-pointers
+  - id: c-strings
+    name: "Chaînes de caractères (Strings)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: c-warmup
+      challenge: c-strings
+  - id: c-memory
+    name: "Mémoire (Memory)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: c-warmup
+      challenge: c-memory
+resources:
+  - name: "Commencer ici : le C en partant de zéro"
+    type: markdown
+    content: |
+      ## De quoi parle ce module
+
+      La plupart des programmes que l'on démontera dans ce dojo ont été écrits en
+      C. Quand on lit de l'assembleur ou la sortie d'un décompilateur, on lit du
+      C qui a été transformé en instructions machine ; connaître un peu de C
+      permet donc de deviner à quoi ressemblait le code d'origine. Le C permet
+      aussi à un programme de toucher directement à la mémoire et ne vérifie pas
+      qu'on reste à l'intérieur de ce qui a été alloué. C'est la source de
+      presque tous les bogues mémoire des modules ultérieurs.
+
+      Ce module fonctionne à l'envers par rapport au reste du dojo. **On écrit un
+      petit programme en C, et le défi le corrige.** Aucune connaissance
+      préalable du C n'est requise. Lire cette page une fois, puis faire les défis
+      dans cet ordre : `c-compile`, `c-types`, `c-pointers`, `c-strings`,
+      `c-memory`.
+
+      ## Comment fonctionne le correcteur automatique
+
+      Chaque défi présenté ici est un **correcteur automatique (grader)**, un
+      programme qui teste d'autres programmes.
+
+      ```
+      /challenge/c-types                   no argument: prints YOUR task
+      /challenge/c-types ~/solution        with a path: tests your program
+      ```
+
+      Les étapes sont les mêmes à chaque fois :
+
+      1. Lancer le défi sans argument et lire le travail demandé. Des détails
+         comme les noms et les formats diffèrent d'un étudiant à l'autre : lire
+         sa propre copie.
+      2. Écrire le programme dans `~/solution.c` avec `nano` (un éditeur de texte
+         en terminal).
+      3. Le compiler : `gcc ~/solution.c -o ~/solution`. Cela transforme le texte
+         en un programme exécutable appelé `solution`.
+      4. Relancer le défi avec le chemin de ce programme.
+
+      Le correcteur automatique exécute le programme plusieurs fois. Chaque
+      exécution reçoit une **entrée aléatoire** et le correcteur vérifie ce que le
+      programme affiche. Taper les réponses attendues en dur dans le programme ne
+      fonctionnera pas, car l'entrée change à chaque exécution. Le programme doit
+      calculer la réponse.
+
+      Le correcteur compare la sortie ligne par ligne. Il ignore les espaces en
+      fin de ligne et les lignes vides à la fin de la sortie, mais les mots, les
+      nombres et la ponctuation doivent correspondre au travail demandé. Quand un
+      test échoue, trois blocs s'affichent : l'entrée donnée au programme, la
+      sortie attendue et la sortie produite. Les comparer caractère par caractère.
+      Si le programme plante ou s'exécute plus de 5 secondes, le correcteur le
+      signale.
+
+      Le programme s'exécute sans privilèges particuliers, il ne peut donc pas
+      lire le flag lui-même. Quand tous les tests passent, le correcteur affiche
+      le flag.
+
+      ## Concept 1 : compiler un programme
+
+      Un ordinateur ne peut pas exécuter directement du texte C. Un
+      **compilateur** (`gcc` ici) transforme le **fichier source** en un
+      **binaire**, un fichier d'instructions machine que le CPU peut exécuter.
+      Voici le plus petit programme utile, `hello.c` :
+
+      ```c
+      #include <stdio.h>
+
+      int main(void) {
+          printf("hello from C\n");
+          return 0;
+      }
+      ```
+
+      - `#include <stdio.h>` fait venir la déclaration de `printf`, la fonction d'affichage.
+      - `main` est le point de départ de tout programme C. `int` indique qu'elle renvoie un nombre entier ; `return 0` signifie « cela a fonctionné ».
+      - `\n` est un caractère de saut de ligne : il termine la ligne de sortie.
+      - Chaque instruction se termine par `;`.
+
+      ```
+      $ gcc hello.c -o hello
+      $ ./hello
+      hello from C
+      ```
+
+      `-o hello` nomme le fichier de sortie. `./` signifie « le fichier dans ce
+      répertoire » (le shell ne cherche pas dans le répertoire courant sauf
+      indication explicite). La commande `file` montre ce qui a été construit :
+
+      ```
+      $ file hello
+      hello: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, ...
+      ```
+
+      **ELF** est le format de fichier des programmes sous Linux. **x86-64** est
+      le type de CPU auquel les instructions sont destinées. Tout le reste du dojo
+      porte sur des programmes comme celui-ci.
+
+      **Lire une erreur du compilateur.** En oubliant le point-virgule après
+      `return 0`, `gcc` affiche :
+
+      ```
+      bad.c: In function 'main':
+      bad.c:1:26: error: expected ';' before '}' token
+          1 | int main(void) { return 0 }
+            |                          ^~
+            |                          ;
+      ```
+
+      Le format est `fichier:ligne:colonne: message`. Le `^~` marque l'endroit où
+      gcc s'est perdu, et le `;` en dessous est la correction qu'il suggère.
+      Corriger la **première** erreur et recompiler : les erreurs suivantes sont
+      souvent des effets secondaires de la première.
+
+      Pour voir ce que `gcc` a produit à partir du C, lui demander de s'arrêter à
+      l'étape de l'assembleur avec `gcc -S -masm=intel hello.c -o -`. Le début de
+      `main` est :
+
+      ```
+      main:
+              endbr64
+              push    rbp
+              mov     rbp, rsp
+      ```
+
+      Il n'est pas nécessaire de comprendre ces lignes pour l'instant. Ce qui
+      compte, c'est que `main` est réellement devenu des instructions. La
+      ressource « Du fichier source au programme qui s'exécute (From source file
+      to running program) » ci-dessous explique les étapes.
+
+      ## Concept 2 : types et tailles
+
+      La mémoire est une longue rangée d'**octets**. Un octet contient un nombre
+      de 0 à 255. Un **type** indique au compilateur combien d'octets occupe une
+      valeur et comment les lire. `char` fait un octet. `int` est un nombre
+      entier. D'autres (`short`, `long`, `double`, ...) ont des tailles
+      différentes, et ces tailles dépendent du système : ne pas les deviner, mais
+      les demander au compilateur avec `sizeof`, qui donne une taille en octets.
+      `printf` affiche un résultat de `sizeof` avec `%zu`.
+
+      Une **structure (struct)** regroupe plusieurs valeurs sous un même nom. Le
+      compilateur place chaque membre à un endroit qui convient au CPU, ce qui
+      peut laisser des trous inutilisés appelés **remplissage (padding)**. Voici
+      un programme-jouet (`sizes.c`) :
+
+      ```c
+      #include <stdio.h>
+      #include <stddef.h>
+
+      struct T {
+          char  tag;
+          int   count;
+          short level;
+      };
+
+      int main(void) {
+          int nums[5];
+          printf("sizeof(int)      = %zu\n", sizeof(int));
+          printf("sizeof(nums)     = %zu\n", sizeof(nums));
+          printf("sizeof(struct T) = %zu\n", sizeof(struct T));
+          printf("offset of tag    = %zu\n", offsetof(struct T, tag));
+          printf("offset of count  = %zu\n", offsetof(struct T, count));
+          printf("offset of level  = %zu\n", offsetof(struct T, level));
+          return 0;
+      }
+      ```
+
+      ```
+      sizeof(int)      = 4
+      sizeof(nums)     = 20
+      sizeof(struct T) = 12
+      offset of tag    = 0
+      offset of count  = 4
+      offset of level  = 8
+      ```
+
+      Ligne par ligne : un `int` occupe 4 octets. Un tableau de 5 int occupe
+      5 x 4 = 20. `offsetof` indique à combien d'octets du début de la structure
+      se situe un membre. Les membres totalisent 1 + 4 + 2 = 7 octets, mais la
+      structure en fait 12. Le schéma montre pourquoi :
+
+      ```
+      byte:   0     1  2  3   4  5  6  7   8  9   10 11
+            +-----+--------+-----------+-------+--------+
+            | tag | (pad)  |   count   | level | (pad)  |
+            +-----+--------+-----------+-------+--------+
+      ```
+
+      `count` est un `int` et préfère commencer à un multiple de 4 : 3 octets de
+      remplissage suivent donc `tag`. La structure se termine aussi par 2 octets
+      de remplissage afin qu'un tableau de `struct T` garde chaque `count` aligné.
+      Cela a son importance plus tard : quand on lit du code compilé, un membre
+      apparaît comme « début de la structure plus un certain nombre », et ce
+      nombre est l'un de ces offsets.
+
+      ## Concept 3 : les pointeurs
+
+      Chaque octet de mémoire a un nombre appelé son **adresse**. Un **pointeur**
+      est une variable qui stocke une adresse. Deux symboles font le travail :
+
+      - `&x` signifie « l'adresse de `x` ».
+      - `*p` signifie « la valeur stockée à l'adresse contenue dans `p` ».
+
+      ```c
+      int x = 7;
+      int *p = &x;     // p holds the address of x
+      *p = 9;          // follow p, and change what is there
+      ```
+
+      L'exécution d'un programme-jouet (`ptrs.c`) qui fait cela et affiche les
+      adresses a donné :
+
+      ```
+      x = 9, *p = 9
+      &x = 0x7ffec8228530, p = 0x7ffec8228530
+      ```
+
+      `x` a changé alors qu'on n'a jamais écrit `x = 9`, parce que `p` pointe sur
+      `x`. Les deux adresses affichées sont identiques, puisque `p` stocke `&x`.
+      Les adresses obtenues différeront de celles-ci : le système choisit un
+      endroit différent à chaque exécution. La mémoire ressemble à ceci :
+
+      ```
+      variable x (an int, 4 bytes)         variable p (a pointer, 8 bytes)
+      lives at address 0x7ffec8228530      lives somewhere else
+      +----------+                         +----------------+
+      |    9     |  <---------------------- | 0x7ffec8228530 |
+      +----------+      p points at x       +----------------+
+      ```
+
+      `p` est une variable à part entière. Ce qu'elle stocke, c'est l'adresse de
+      `x`. Sur un système 64 bits, une adresse occupe 8 octets, et c'est pourquoi
+      un pointeur fait 8 octets.
+
+      À quoi bon ? Le C donne à une fonction des **copies** de ses arguments. Si
+      une fonction doit modifier une variable de l'appelant, celui-ci doit
+      transmettre son adresse et la fonction doit écrire à travers cette adresse.
+
+      **Tableaux et arithmétique des pointeurs.** Un tableau est une rangée de
+      valeurs côte à côte. Son nom se comporte comme un pointeur sur la première.
+      Ajouter 1 à un pointeur le déplace de la taille de ce sur quoi il pointe,
+      et non d'un seul octet :
+
+      ```
+      int arr[3] = {10, 20, 30};
+      int *q = arr;
+
+      q = 0x7ffec8228554, q+1 = 0x7ffec8228558, *(q+1) = 20
+
+      address:  ...554      ...558      ...55c
+               +----------+----------+----------+
+               |    10    |    20    |    30    |
+               +----------+----------+----------+
+                  q          q+1        q+2
+      ```
+
+      `q+1` est 4 octets après `q` car un `int` fait 4 octets. `*(q+1)` revient au
+      même que `q[1]`. Les crochets sont un raccourci pour « se décaler, puis
+      déréférencer ».
+
+      ## Concept 4 : les chaînes de caractères et le terminateur NUL
+
+      Le C n'a pas de type chaîne de caractères. Une **chaîne de caractères** est
+      un tableau de `char`, où chaque `char` est un nombre sur un octet (le code
+      d'une lettre), et la fin est marquée par un octet de valeur 0, noté `'\0'`
+      et appelé le **terminateur NUL (NUL terminator)**. Rien ne stocke la
+      longueur. Des fonctions comme `strlen` et `printf("%s")` avancent jusqu'à
+      trouver un 0.
+
+      Le programme-jouet déclare `char word[6] = "hello";` et affiche chaque
+      octet :
+
+      ```
+      strlen = 5, sizeof = 6
+      word[0] = 104     'h'
+      word[1] = 101     'e'
+      word[2] = 108     'l'
+      word[3] = 108     'l'
+      word[4] = 111     'o'
+      word[5] =   0     (the NUL)
+      ```
+
+      (Le programme n'affiche que les nombres ; les lettres sont ajoutées ici pour
+      faciliter la lecture.) En mémoire :
+
+      ```
+      index:    0    1    2    3    4    5
+              +----+----+----+----+----+----+
+              | h  | e  | l  | l  | o  | \0 |
+              +----+----+----+----+----+----+
+      value:   104  101  108  108  111   0
+      ```
+
+      `strlen` compte les caractères avant le NUL, elle renvoie donc 5. `sizeof`
+      compte le tableau entier, NUL inclus, elle renvoie donc 6. Une chaîne de 5
+      lettres a besoin de 6 octets. Si le tableau ne faisait que 5 octets, le NUL
+      tomberait en dehors, et `strlen` et `printf` continueraient à lire ce qui se
+      trouve juste après en mémoire.
+
+      `fgets(buf, size, stdin)` lit une ligne dans `buf` et **conserve le saut de
+      ligne** à la fin. Le supprimer en l'écrasant par un NUL avant toute mesure.
+
+      ## Concept 5 : la pile et le tas
+
+      Un programme en cours d'exécution a deux endroits pour les données qu'il
+      crée :
+
+      ```
+      high addresses
+        stack    local variables; freed automatically when the function returns
+        ...
+        heap     memory you request with malloc; yours until you call free
+        ...
+      low addresses
+      ```
+
+      Les variables comme `x` et `word` ci-dessus vivent sur la **pile (stack)** :
+      le programme fait de la place au démarrage de la fonction et la récupère au
+      retour de celle-ci. Utiliser le **tas (heap)** lorsqu'on ne découvre la
+      quantité nécessaire qu'en cours d'exécution, ou lorsque des données doivent
+      survivre à la fonction qui les a créées.
+
+      ```c
+      char *heap = malloc(8);     // ask for 8 bytes; heap holds their address
+      strcpy(heap, "abc");        // copy the 4 bytes a, b, c, NUL into it
+      printf("%s at %p\n", heap, (void *)heap);
+      free(heap);                 // give the 8 bytes back
+      ```
+
+      Le programme-jouet a affiché `heap string = abc at 0x6380c1b9b2b0`. Noter
+      que l'adresse du tas a l'air très différente des adresses de pile ci-dessus
+      (`0x7ffe...`) : ce sont des régions différentes.
+
+      ```
+      heap (malloc'd 8 bytes)
+      +----+----+----+----+----+----+----+----+
+      | a  | b  | c  | \0 |  ? |  ? |  ? |  ? |    ? = unset: could be anything
+      +----+----+----+----+----+----+----+----+
+      ```
+
+      Règles pour `malloc` :
+
+      - Il prend une taille en **octets**. Pour 10 int, demander `10 * sizeof(int)`.
+      - Il renvoie `NULL` quand il ne peut pas fournir la mémoire. Le vérifier.
+      - La mémoire qu'il renvoie n'est pas effacée. Elle peut contenir de vieux
+        déchets.
+      - Appeler `free` une fois pour chaque `malloc`, et ne plus toucher à la
+        mémoire ensuite.
+      - Rien n'empêche d'écrire au-delà de la fin. Le programme se contente
+        d'abîmer ce qui se trouve juste à côté. C'est ce que les modules ultérieurs
+        exploitent.
+
+      ## Comment lire la sortie des outils
+
+      - **Erreurs de `gcc` :** `fichier:ligne:colonne: message` ; commencer par la
+        première.
+      - **`gcc -Wall`** active davantage d'avertissements. Un avertissement n'est
+        pas une erreur, mais c'est souvent une vraie faute. Compiler avec `-Wall`
+        pendant l'apprentissage.
+      - **Un échec du correcteur :** les trois blocs `input given`,
+        `expected output`, `your output`. Trouver le premier caractère où les deux
+        derniers diffèrent.
+      - **`Segmentation fault` / SIGSEGV :** le programme a touché à de la mémoire
+        à laquelle il n'a pas droit. Chercher un pointeur jamais initialisé, un
+        indice au-delà de la fin d'un tableau, ou un `&` manquant dans `scanf`.
+      - **`%p`** affiche une adresse en hexadécimal (base 16 : chiffres `0-9` puis
+        `a-f`, et `0x` la signale). Convertir le pointeur en `(void *)` lors de
+        l'affichage.
+
+      ## Glossaire
+
+      - **Adresse :** le nombre qui indique où vit un octet en mémoire.
+      - **Tableau (array) :** des valeurs d'un même type stockées côte à côte.
+      - **Binaire :** un fichier de programme compilé que l'on peut exécuter.
+      - **Octet (byte) :** l'unité de base de la mémoire, contenant de 0 à 255.
+      - **Compilateur (`gcc`) :** l'outil qui transforme le code source en binaire.
+      - **ELF :** le format de fichier des programmes sous Linux.
+      - **Correcteur automatique (grader) :** un programme qui exécute celui qu'on a écrit et vérifie sa sortie.
+      - **Tas (heap) :** la mémoire que l'on demande avec `malloc` et que l'on rend avec `free`.
+      - **Hexadécimal :** les nombres en base 16 ; les adresses s'affichent en général ainsi.
+      - **Terminateur NUL (`'\0'`) :** l'octet nul qui termine une chaîne de caractères.
+      - **NULL :** le pointeur « qui ne pointe sur rien » ; `malloc` le renvoie en cas d'échec.
+      - **Offset :** à combien d'octets du début de quelque chose se situe une partie.
+      - **Remplissage (padding) :** des octets inutilisés que le compilateur ajoute dans une structure.
+      - **Pointeur :** une variable qui contient une adresse.
+      - **Fichier source :** le texte C que l'on écrit.
+      - **Pile (stack) :** la région qui contient les variables locales, récupérée au retour.
+      - **Chaîne de caractères (string) :** un tableau de `char` qui se termine par un NUL.
+      - **Structure (struct) :** plusieurs valeurs regroupées sous un même nom.
+      - **`sizeof` :** la réponse du compilateur à « combien d'octets ? ».
+
+      ## Erreurs courantes
+
+      - Oublier le `&` dans `scanf("%d", &a)`. `scanf` a besoin de l'adresse pour pouvoir remplir la variable.
+      - Oublier le point-virgule à la fin d'une instruction, ou celui qui suit l'accolade fermante d'une structure.
+      - Faire un tableau de caractères exactement aussi long que le texte, sans laisser de place pour le NUL.
+      - Oublier que `fgets` conserve le saut de ligne, si bien que la sortie a un retour à la ligne en trop ou que la longueur est décalée de un.
+      - Taper un nombre de taille en dur au lieu d'utiliser `sizeof`.
+      - Demander à `malloc` un nombre d'éléments au lieu d'un nombre d'octets.
+      - Partir d'un « plus grand jusqu'ici » à 0 alors que tous les nombres peuvent être négatifs.
+      - Afficher avec la mauvaise lettre de format : `%d` pour les nombres entiers, `%zu` pour `sizeof`, `%s` pour les chaînes, `%c` pour un seul caractère.
+      - Utiliser de la mémoire après `free`, ou appeler `free` deux fois sur le même pointeur.
+      - Sauter l'étape de compilation après une modification : le correcteur exécute alors l'ancien binaire.
+
+      ## Pour aller plus loin
+
+      - `man 3 printf`, `man 3 malloc`, `man 3 strlen` (la commande `man` affiche les manuels intégrés ; appuyer sur `q` pour quitter).
+      - Les dojos « Intro to Cybersecurity » de pwn.college, sur https://pwn.college, sont gratuits et couvrent le terminal Linux, l'assembleur et les erreurs mémoire. À utiliser pour aller plus loin.
+      - Beej's Guide to C Programming, gratuit en ligne sur https://beej.us/guide/bgc/ .
+
+  - name: "Pourquoi apprendre le C d'abord"
+    type: markdown
+    content: |
+      La plupart des programmes que l'on examinera plus loin dans ce dojo ont été
+      écrits en C, et un **décompilateur** (un outil qui retransforme un programme
+      compilé en C approximatif) affiche du C. Avoir écrit un peu de C soi-même
+      rend cette sortie lisible.
+
+      Le C est mince : il n'y a presque rien entre le code source et les
+      instructions machine. Une variable locale devient un emplacement sur la
+      pile, un indice de tableau devient un calcul d'adresse, et un champ de
+      structure devient une distance fixe depuis le début de la structure. Le C ne
+      vérifie pas non plus le travail. Écrire au-delà de la fin d'un tableau ou
+      utiliser de la mémoire après l'avoir libérée est autorisé, et c'est pourquoi
+      ces fautes sont le point de départ de l'exploitation de binaires.
+
+  - name: "Du fichier source au programme qui s'exécute"
+    type: markdown
+    content: |
+      `gcc` réalise quatre tâches à la suite :
+
+      1. **Prétraiter** (`gcc -E`) : insérer le contenu des fichiers `#include` et développer les `#define`.
+      2. **Compiler** (`gcc -S`) : transformer le C en assembleur, la forme lisible des instructions du CPU.
+      3. **Assembler** (`gcc -c`) : transformer l'assembleur en un fichier objet de vrai code machine, avec des blancs pour les appels vers du code situé ailleurs.
+      4. **Éditer les liens** : remplir ces blancs à l'aide de bibliothèques, comme celle qui fournit `printf`, et produire le programme final.
+
+      Lancer `gcc file.c -o name` fait les quatre. Lancer une étape à la fois (les
+      options ci-dessus) permet de regarder ce que chacune a produit.
+
+  - name: "Pointeurs et mémoire en une page"
+    type: markdown
+    content: |
+      Un **pointeur** contient une adresse. `&x` est l'adresse de `x` ; `*p` est
+      la valeur stockée à l'adresse contenue dans `p`. Ajouter 1 à un `int *` le
+      déplace de `sizeof(int)` octets, et non d'un seul octet.
+
+      Un programme en cours d'exécution conserve ses données dans quelques
+      régions :
+
+      ```
+      high addresses
+        stack    local variables; cleaned up when the function returns
+        ...
+        heap     memory from malloc; yours until you call free
+        .data    global variables that start with a value
+        .rodata  constants and string literals (read-only)
+        .text    the program's instructions
+      low addresses
+      ```
+
+      Une **chaîne de caractères** est un tableau de caractères qui se termine par
+      un octet nul (`'\0'`). Rien n'enregistre sa longueur ; le code trouve la fin
+      en cherchant ce zéro.

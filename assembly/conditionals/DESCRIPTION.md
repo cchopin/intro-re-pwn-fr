@@ -1,0 +1,1 @@
+Le programme vérifie le nombre saisi par une suite de comparaisons, et seul un ensemble étroit de nombres parvient jusqu'au flag. Lire chaque comparaison dans l'assembleur et en déduire à quoi le nombre doit ressembler.

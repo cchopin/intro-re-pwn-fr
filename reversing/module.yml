@@ -1,0 +1,1163 @@
+name: "Rétro-ingénierie (Reverse Engineering)"
+description: |
+  Combiner analyse statique et débogage pour comprendre de petits programmes
+  sans voir leur code source.
+
+  Première découverte du sujet ? Lire les leçons **Pour commencer** ci-dessous
+  avant le premier défi. Elles déroulent un exemple complet, d'un programme dont
+  on ne sait rien jusqu'à l'entrée qu'il attend.
+challenges:
+  - id: stripped
+    name: "Un binaire dépouillé de ses symboles (A Stripped Binary)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: reversing
+      challenge: stripped
+  - id: xor-key
+    name: "Retrouver une clé XOR (Recover an XOR Key)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: reversing
+      challenge: xor-key
+  - id: multi-func
+    name: "Suivre plusieurs fonctions (Follow Multiple Functions)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: reversing
+      challenge: multi-func
+  - id: encoded-string
+    name: "Décoder une chaîne de caractères (Decode a String)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: reversing
+      challenge: encoded-string
+  - id: gdb-runtime
+    name: "Observer un programme dans GDB (Observe a Program in GDB)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: reversing
+      challenge: gdb-runtime
+  - id: simple-crackme
+    name: "Crackme simple (Simple Crackme)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: reversing
+      challenge: simple-crackme
+resources:
+  - name: "Pour commencer : ce qu'est la rétro-ingénierie (Start here: what reverse engineering is)"
+    type: markdown
+    content: |
+      ## De quoi traite ce module
+
+      La **rétro-ingénierie** (reverse engineering, RE) consiste à déterminer ce
+      que fait un programme quand on ne dispose que du programme compilé, et non
+      du code source à partir duquel il a été écrit. Chaque défi de ce module est
+      un petit programme Linux qui vérifie une saisie : un nombre, un mot de
+      passe ou une position dans une table. Il s'agit de lire son code machine,
+      de l'exécuter sous un débogueur (debugger), puis de transformer ce qu'on a
+      appris en l'entrée qu'il accepte. Tous les modules suivants s'appuient sur
+      celui-ci : avant de pouvoir exploiter un bogue, il faut le trouver et
+      comprendre le code qui l'entoure.
+
+      Ce module suppose acquis **Bases de l'assembleur (Assembly Basics)**
+      (registres, `mov`, `cmp`, sauts) et **Regarder à l'intérieur des programmes
+      (Looking Inside Programs)** (`strings`, `objdump`, `ltrace`). Si une ligne
+      comme `mov eax,DWORD PTR [rbp-0x4]` n'évoque encore rien, mieux vaut
+      d'abord revenir à ces modules.
+
+      ## La méthode de travail
+
+      La rétro-ingénierie est une boucle d'hypothèses et de vérifications. La
+      plupart des problèmes passent par quatre étapes, souvent plus d'une fois :
+
+      ```
+       1. LOOK            2. STATIC ANALYSIS     3. DYNAMIC ANALYSIS    4. CONFIRM
+       run it once,       read the code          run it under a         compute the
+       file, strings,     without running it:    debugger, stop it,     answer (often
+       ltrace             objdump, Ghidra        inspect and change     in Python) and
+                                                 values: gdb            give it to the
+                                                                        real program
+         |                     |                       |                     |
+         +----> form a guess --+----> test the guess --+----> works? done.   |
+                     ^                                        no? go back ---+
+      ```
+
+      1. **Regarder.** Consacrer deux minutes aux questions peu coûteuses. De
+         quel type de fichier s'agit-il (`file`) ? Quel texte contient-il
+         (`strings`) ? Qu'affiche-t-il quand on le lance ? Quelles fonctions de
+         bibliothèque appelle-t-il (`ltrace`) ? À ce stade, on collecte des
+         indices, pas des réponses.
+      2. L'**analyse statique** (static analysis) consiste à lire le programme
+         sans l'exécuter. Un **désassembleur** (disassembler, `objdump`) montre
+         les instructions machine. Un **décompilateur** (decompiler, Ghidra)
+         retransforme ces instructions en C approximatif, plus rapide à lire
+         mais parfois faux sur de petits détails.
+      3. L'**analyse dynamique** (dynamic analysis) consiste à exécuter le
+         programme et à l'observer. Un **débogueur** (`gdb`) peut arrêter le
+         programme sur n'importe quelle instruction, montrer les registres et la
+         mémoire à cet instant, et les modifier.
+      4. **Confirmer.** Donner la réponse au vrai programme. C'est le programme
+         qui juge, pas les notes prises. S'il dit non, l'une des hypothèses était
+         fausse ; il faut revenir en arrière et trouver laquelle.
+
+      ## Les outils de ce dojo
+
+      | Outil | À quoi il sert | Comment le lancer |
+      |---|---|---|
+      | `file`, `strings`, `readelf` | premier coup d'œil sur un programme | `readelf -h /challenge/NAME` |
+      | `objdump` | désassembler | `objdump -d -M intel /challenge/NAME \| more` |
+      | `ltrace` | lister les appels de bibliothèque au fil de l'exécution | `ltrace /challenge/NAME` |
+      | Ghidra | décompiler en C (interface graphique) | `ghidraRun` depuis l'espace de travail Desktop |
+      | Ghidra headless | décompiler depuis un terminal | `analyzeHeadless` (leçon « Ghidra et gdb dans ce dojo ») |
+      | radare2 + décompilateur de Ghidra | décompilation rapide dans un terminal | `r2 -A -qc 'pdg @ main' /challenge/NAME` |
+      | `gdb` avec pwndbg | débogueur | `gdb /challenge/NAME` |
+      | `python3` | calculatrice et petits scripts | `python3` |
+
+      Ghidra est installé dans `/opt/ghidra`. Son propre cours pour débutants et
+      son aide-mémoire se trouvent dans `/opt/ghidra/docs/GhidraClass/Beginner/`
+      et `/opt/ghidra/docs/CheatSheet.html`.
+
+      ## Un ordre conseillé
+
+      1. **xor-key** : les noms de fonctions sont présents ; un `xor`, un `cmp`.
+      2. **stripped** : les noms ont disparu ; il faut trouver `main` soi-même.
+      3. **simple-crackme** : une boucle de décodage avec une clé d'un octet.
+      4. **encoded-string** : une boucle de décodage où chaque octet reçoit une
+         clé différente.
+      5. **multi-func** : une table d'adresses de fonctions.
+      6. **gdb-runtime** : la réponse n'existe que pendant l'exécution du
+         programme.
+
+      Lire les leçons suivantes dans l'ordre. « Exemple détaillé » rassemble
+      le tout sur un programme jouet qui ne fait pas partie des défis.
+
+  - name: "Notions : trouver main dans un programme dépouillé de ses symboles (Concepts: finding main in a stripped program)"
+    type: markdown
+    content: |
+      ## Les symboles, et ce que le stripping supprime
+
+      Quand `gcc` construit un programme, il conserve une **table des symboles**
+      (symbol table) : une liste de noms (`main`, `check`, noms de variables
+      globales) avec l'adresse de chacun. Les outils s'en servent pour étiqueter
+      le désassemblage (disassembly) avec `<main>:` et pour permettre de taper
+      `break main` dans gdb. Le programme n'a pas besoin de ces noms pour
+      s'exécuter.
+
+      `strip` supprime la table des symboles. Le résultat est un binaire
+      **dépouillé de ses symboles (stripped)**. Toutes les instructions sont
+      encore là ; seules les étiquettes ont disparu. `file` l'indique :
+
+      ```
+      toylock-stripped: ELF 64-bit LSB executable, x86-64, ... stripped
+      ```
+
+      Les noms des **fonctions de bibliothèque** comme `printf` et `memcmp`
+      subsistent, car le programme en a besoin pour retrouver ces fonctions dans
+      la bibliothèque C à son démarrage.
+
+      ## Comment démarre un programme C
+
+      `main` n'est pas le premier code exécuté. Le **point d'entrée** (entry
+      point) est l'adresse à laquelle Linux commence à exécuter le programme. Il
+      est inscrit dans l'en-tête du fichier et désigne un petit morceau de code
+      de démarrage appelé `_start` :
+
+      ```
+       Linux loads the program
+               |
+               v
+       _start                    at the entry point address (readelf -h)
+               |  puts the ADDRESS OF main into rdi, the first-argument register
+               v
+       __libc_start_main(main, ...)      inside the C library
+               |  sets up the library, then calls the function it was given
+               v
+       main(argc, argv, envp)    the code the programmer wrote
+               |
+               v
+       exit(whatever main returned)
+      ```
+
+      Sous Linux x86-64, les six premiers arguments d'un appel de fonction
+      transitent par les registres `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`, dans
+      cet ordre. L'adresse de `main` est donc ce que `_start` place dans `rdi`
+      juste avant d'appeler `__libc_start_main`.
+
+      ## La recette
+
+      1. Lancer `readelf -h PROGRAM` et lire la ligne `Entry point address`.
+      2. Lancer `objdump -d -M intel PROGRAM | more`, puis chercher cette adresse
+         (taper `/` et l'adresse sans `0x`, puis Entrée). `more` affiche un écran
+         à la fois : Espace pour l'écran suivant, `/` pour chercher, `q` pour
+         quitter.
+      3. Quelques lignes plus bas apparaît `mov rdi,ADDRESS`, puis un `call`,
+         puis `hlt`. Cette `ADDRESS` est `main`.
+
+      L'exemple détaillé (worked example) le montre sur un vrai programme. Deux
+      mises en garde :
+
+      - **objdump invente des étiquettes dans les programmes dépouillés de leurs
+        symboles.** Il nomme chaque adresse d'après le symbole le plus proche
+        qu'il connaît encore, d'où des absurdités comme
+        `call 40124b <fgets@plt+0x16b>`. Cet appel ne va nulle part près de
+        `fgets`. Ignorer le texte entre `< >` et se fier au nombre.
+      - Tous les programmes de ce module sont construits en **non-PIE** : ils
+        sont chargés aux mêmes adresses fixes à chaque exécution et l'adresse
+        dans `mov rdi,ADDRESS` est la vraie. Un **PIE** (position-independent
+        executable, exécutable indépendant de la position) est chargé à une
+        adresse aléatoire à chaque exécution ; son `_start` utilise à la place
+        `lea rdi,[rip+0x...]`, et le commentaire qu'objdump affiche à la suite
+        contient le décalage de `main`.
+
+      Ghidra et radare2 appliquent cette même recette automatiquement. Dans un
+      programme dépouillé de ses symboles, Ghidra présente le code de démarrage
+      sous le nom `entry`, et la décompilation de `entry` donne
+      `__libc_start_main(FUN_004012ac, ...)` : le premier argument est `main`.
+      Connaître la recette reste utile, car elle indique quoi vérifier quand un
+      outil se trompe.
+
+  - name: "Notions : boucles d'encodage, XOR et tables de correspondance (Concepts: encode loops, XOR, and lookup tables)"
+    type: markdown
+    content: |
+      ## Pourquoi les programmes cachent des chaînes de caractères
+
+      Si un mot de passe figure en clair dans le programme, `strings` le montre
+      en une seconde. Les programmes simples l'**encodent** donc (encode) : ils
+      stockent une version brouillée et utilisent une petite règle réversible
+      pour transformer l'entrée saisie en forme brouillée, ou la forme brouillée
+      en texte (**décodage**, decode). Ce n'est pas du vrai chiffrement.
+      Quiconque lit la règle peut l'annuler, et lire la règle est précisément le
+      travail à faire.
+
+      ## XOR
+
+      **XOR** (OU exclusif, `^` en C et en Python, `xor` en assembleur) compare
+      deux nombres bit à bit. Chaque bit du résultat vaut 1 quand les deux bits
+      d'entrée diffèrent :
+
+      ```
+        bit A  bit B  A^B           0x61  = 0110 0001   the letter 'a'
+          0      0     0          ^ 0x13  = 0001 0011   a key byte
+          0      1     1          = 0x72  = 0111 0010   scrambled
+          1      0     1          ^ 0x13  = 0001 0011   the same key again
+          1      1     0          = 0x61  = 0110 0001   back to 'a'
+      ```
+
+      La partie droite montre la propriété qui rend XOR si répandu : appliquer
+      deux fois la même clé redonne la valeur de départ. Si
+      `scrambled = plain ^ key`, alors `plain = scrambled ^ key`. XOR s'annule
+      avec XOR.
+
+      ## À quoi ressemble une boucle en `-O0`
+
+      Les programmes d'ici sont compilés sans optimisation (`-O0`), donc toutes
+      les boucles `for` ont la même forme. Le compteur de boucle se trouve sur la
+      pile (stack) :
+
+      ```
+             mov  DWORD PTR [rbp-0x4],0x0    ; i = 0
+             jmp  CHECK                      ; test the condition first
+      BODY:  ...                             ; one round of work, uses i
+             add  DWORD PTR [rbp-0x4],0x1    ; i = i + 1
+      CHECK: mov  eax,DWORD PTR [rbp-0x4]
+             cmp  eax,LIMIT
+             jl   BODY                       ; go back while i < LIMIT
+      ```
+
+      Pour trouver une boucle, chercher un saut qui part **en arrière** (vers
+      une adresse plus petite). Compter ensuite les tours avec soin : `jl` (jump
+      if less, saut si inférieur) signifie `i < LIMIT`, soit `LIMIT` tours. `jle`
+      (jump if less or equal, saut si inférieur ou égal) signifie `i <= LIMIT`,
+      soit `LIMIT + 1` tours.
+
+      Le corps d'une **boucle d'encodage** (encode loop) comporte trois parties :
+      lire un octet (`movzx eax,BYTE PTR
+      [...]`), le combiner avec quelque chose (`xor`, `add`, `sub`, `imul`), et
+      écrire un octet (`mov BYTE PTR [...],dl`). Une fois ces trois parties
+      trouvées, on tient la règle.
+
+      ## Tables de correspondance
+
+      Une **table de correspondance** (lookup table) est un tableau de constantes
+      stocké dans le programme, lu à une position (un **indice**, index) que le
+      code calcule. Les octets sont placés côte à côte en mémoire :
+
+      ```
+       address   0x402008  0x402009  0x40200a  0x40200b
+       value       0x13      0x37      0x42      0x7f
+       index       [0]       [1]       [2]       [3]
+      ```
+
+      En assembleur, la lecture de `table[index]` ressemble à ceci :
+
+      ```
+      movzx  eax,BYTE PTR [rax+0x402008]    ; one byte from (0x402008 + rax)
+      ```
+
+      La constante est l'adresse de la table et le registre est l'indice. Pour
+      des entrées plus grandes, l'indice est multiplié par la taille d'une
+      entrée : `[rax*4+ADDR]` pour des nombres de 4 octets, `[rax*8+ADDR]` pour
+      des valeurs de 8 octets. Une valeur de 8 octets est souvent l'**adresse
+      d'une fonction**. Une table d'adresses de fonctions suivie d'un `call rax`
+      (un **appel indirect**, indirect call, dont la cible vient d'un registre)
+      est le moyen par lequel un programme choisit la fonction à exécuter
+      d'après un nombre.
+
+      **`i % 4` dans le désassemblage.** Une clé qui se répète tous les 4 octets
+      utilise `table[i % 4]`. gcc écrit `%` sous la forme d'une séquence
+      d'apparence étrange, parce qu'il doit aussi gérer les nombres négatifs :
+
+      ```
+      sar    eax,0x1f
+      shr    eax,0x1e
+      add    edx,eax
+      and    edx,0x3        ; <- the 3 means "% 4" (for i >= 0, i % 4 == i & 3)
+      sub    edx,eax
+      ```
+
+      Quand `and REG,0x3` (ou `0x7`, `0xf`) apparaît à côté de décalages de
+      bits, penser « reste de la division par 4 (ou 8, ou 16) ».
+
+      ## Annuler une règle d'encodage
+
+      Annuler les étapes **dans l'ordre inverse**, chacune par son opération
+      opposée :
+
+      | le programme a fait | il faut faire |
+      |---|---|
+      | `x ^ k` | `x ^ k` (XOR s'annule lui-même) |
+      | `x + k` | `x - k` |
+      | `x - k` | `x + k` |
+      | la dernière étape | en premier |
+
+      Les registres de la machine rebouclent : un octet qui dépasse `0xff`
+      repart de `0x00`. Les nombres Python ne rebouclent jamais ; après chaque
+      `+` ou `-`, ajouter donc `& 0xff` pour ne garder que les 8 bits de poids
+      faible, comme le fait le programme.
+
+      Repérer dans quel sens travaille le programme. S'il **décode** des octets
+      stockés et compare le résultat à l'entrée saisie, exécuter soi-même le
+      décodage (ou lire le texte décodé dans gdb). S'il **encode l'entrée
+      saisie** et la compare à des octets stockés, il faut inverser la règle.
+      L'exemple détaillé relève du second cas.
+
+  - name: "Ghidra et gdb dans ce dojo (Ghidra and gdb in this dojo)"
+    type: markdown
+    content: |
+      ## Ghidra, en mode graphique
+
+      Ouvrir l'espace de travail (workspace) **Desktop** dans pwn.college, y
+      ouvrir un terminal et lancer `ghidraRun`. Ensuite :
+
+      1. Accepter la licence, fermer la fenêtre des astuces.
+      2. **File → New Project → Non-Shared Project**, choisir un dossier dans le
+         répertoire personnel et un nom, **Finish**.
+      3. **File → Import File**, choisir `/challenge/NAME`, **OK**, **OK**.
+      4. Double-cliquer sur le programme importé. Répondre **Yes** à
+         « Analyze? », puis cliquer sur **Analyze**.
+      5. À gauche, **Symbol Tree → Functions** liste toutes les fonctions.
+         Cliquer sur l'une d'elles. Le panneau central (**Listing**) montre son
+         assembleur ; le panneau de droite (**Decompile**) montre le C produit
+         par Ghidra. Cliquer sur une ligne dans un panneau met en évidence les
+         lignes correspondantes dans l'autre.
+
+      Deux touches utiles : **L** renomme ce qui se trouve sous le curseur
+      (renommer `FUN_0040124b` en `check` une fois son rôle compris), et **G**
+      saute à une adresse saisie au clavier.
+
+      ## Ghidra sans interface graphique
+
+      `analyzeHeadless` lance la même analyse depuis un terminal. Il lui faut un
+      petit script pour afficher le C décompilé. Enregistrer ce qui suit sous
+      `~/ghidra_scripts/Decompile.java` (par exemple avec `nano`) :
+
+      ```java
+      // Write Ghidra's decompiled C to ~/<program>.decomp.c
+      // Name functions after the script to pick them; name none to get every function.
+      import ghidra.app.decompiler.DecompInterface;
+      import ghidra.app.script.GhidraScript;
+      import ghidra.program.model.listing.Function;
+      import java.io.File;
+      import java.io.PrintWriter;
+      import java.util.Arrays;
+      import java.util.List;
+
+      public class Decompile extends GhidraScript {
+          @Override
+          public void run() throws Exception {
+              List<String> wanted = Arrays.asList(getScriptArgs());
+              File outFile = new File(System.getProperty("user.home"),
+                                      currentProgram.getName() + ".decomp.c");
+              DecompInterface decompiler = new DecompInterface();
+              decompiler.openProgram(currentProgram);
+              try (PrintWriter out = new PrintWriter(outFile)) {
+                  for (Function f : currentProgram.getFunctionManager().getFunctions(true)) {
+                      if (f.isThunk() || f.isExternal()) continue;
+                      if (!wanted.isEmpty() && !wanted.contains(f.getName())) continue;
+                      out.println(decompiler.decompileFunction(f, 60, monitor)
+                                            .getDecompiledFunction().getC());
+                  }
+              }
+              println("wrote " + outFile);
+          }
+      }
+      ```
+
+      Puis le lancer (environ 10 secondes pour un petit programme) :
+
+      ```bash
+      mkdir -p ~/ghidra-projects
+      analyzeHeadless ~/ghidra-projects scratch -import /challenge/NAME -deleteProject \
+          -scriptPath ~/ghidra_scripts -postScript Decompile.java > ~/ghidra.log 2>&1
+      more ~/NAME.decomp.c
+      ```
+
+      `-deleteProject` jette le projet une fois l'analyse terminée, ce qui permet
+      de relancer la même commande. Si `NAME.decomp.c` est absent, lire
+      `~/ghidra.log`.
+
+      ## Le plus rapide : radare2 avec le décompilateur de Ghidra
+
+      radare2 (`r2`) est un autre outil de rétro-ingénierie. La version installée
+      ici inclut le décompilateur de Ghidra, accessible par la commande `pdg` :
+
+      ```bash
+      r2 -A -qc 'pdg @ main' /challenge/NAME 2>/dev/null
+      r2 -A -qc 'afl' /challenge/NAME 2>/dev/null       # list the functions it found
+      ```
+
+      `-A` analyse le programme, `-q` quitte ensuite, `-c` exécute la commande
+      entre guillemets, et `2>/dev/null` masque les messages de progression.
+      radare2 trouve `main` même dans un programme dépouillé de ses symboles ;
+      les autres fonctions sans nom apparaissent sous la forme `fcn.ADDRESS`.
+      Ses noms de variables diffèrent de ceux de Ghidra (`arg1` au lieu de
+      `param_1`), mais la logique est la même.
+
+      ## gdb, les commandes nécessaires
+
+      | Commande | Ce qu'elle fait |
+      |---|---|
+      | `gdb /challenge/NAME` | charge le programme (il ne démarre pas encore) |
+      | `break *0x401228` | arrête l'exécution quand elle atteint cette adresse. Le `*` signifie « adresse » ; sans lui, gdb cherche un nom de fonction, et un programme dépouillé de ses symboles n'en a aucun. |
+      | `run` | démarre le programme. `run < /tmp/in.txt` lui fournit un fichier en entrée. |
+      | `continue` (`c`) | poursuit l'exécution jusqu'au prochain point d'arrêt (breakpoint) |
+      | `ni` / `si` | exécute une instruction ; `si` entre dans les appels, `ni` les enjambe |
+      | `x/1i $pc` | montre l'instruction sur le point de s'exécuter (`$pc` est l'adresse courante) |
+      | `info registers` | tous les registres |
+      | `p/x $eax` | affiche un registre en hexadécimal (`p $eax` pour le décimal) |
+      | `x/8bx ADDRESS` | montre 8 octets de mémoire en hexadécimal (détails dans « Lire les sorties des outils ») |
+      | `set $eax = 0` | modifie un registre |
+      | `attach PID` / `detach` | prend le contrôle d'un processus déjà en cours d'exécution / le relâche |
+      | `kill`, `quit` | arrête le programme / quitte gdb |
+
+      Ici, gdb charge **pwndbg**, une extension qui réaffiche les registres, la
+      pile et les prochaines instructions à chaque arrêt du programme. L'écran
+      est plus chargé, mais les commandes ci-dessus fonctionnent de la même
+      façon.
+
+      **gdb et le flag.** Les programmes des défis sont **setuid** : ils
+      s'exécutent avec un droit supplémentaire qui leur permet de lire `/flag`.
+      Linux retire ce droit quand c'est un débogueur qui démarre le programme.
+      Utiliser gdb pour comprendre le fonctionnement du programme, puis le
+      lancer normalement avec la réponse pour obtenir le flag. (**gdb-runtime**
+      est construit différemment ; son README explique comment.)
+
+  - name: "Exemple détaillé : rétro-ingénierie d'une vérification de mot de passe jouet (Worked example: reversing a toy password check)"
+    type: markdown
+    content: |
+      Voici un programme jouet écrit pour cette leçon. Il ne fait **pas** partie
+      des défis, et sa règle diffère de toutes les leurs. On fait comme si son
+      code source était inconnu ; il est donné à la fin. Toutes les sorties
+      ci-dessous ont été capturées lors de vraies exécutions. Les lignes coupées
+      sont signalées.
+
+      Le programme s'appelle `toylock-stripped`. Il demande un mot de passe.
+
+      ## Étape 1 : regarder
+
+      ```
+      $ file toylock-stripped
+      toylock-stripped: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, BuildID[sha1]=074a0d112cebca200cfecfc122f14d0e531efdc5, for GNU/Linux 3.2.0, stripped
+      ```
+
+      Programme Linux 64 bits (**ELF** est le format de fichier des programmes
+      Linux), **executable** (pas PIE, donc adresses fixes), **stripped** (aucun
+      nom de fonction).
+
+      ```
+      $ strings toylock-stripped        (excerpt: the lines that look like messages)
+      Password:
+      Door open.
+      Wrong.
+      ```
+
+      Les messages sont là ; le mot de passe, non. Il est probablement encodé.
+
+      ```
+      $ echo abcdefgh | ltrace ./toylock-stripped
+      printf("Password: ")                             = 10
+      fgets("abcdefgh\n", 64, 0x70b90aa608e0)          = 0x7ffcf25abfc0
+      strcspn("abcdefgh\n", "\n")                      = 8
+      strlen("abcdefgh")                               = 8
+      memcmp(0x7ffcf25abfa8, 0x402010, 8, 16)          = 15
+      puts("Wrong.")                                   = 7
+      Password: Wrong.
+      +++ exited (status 0) +++
+      ```
+
+      Chaque ligne est un appel de bibliothèque : la fonction, ses arguments et,
+      après `=`, ce qu'elle a renvoyé. Indices :
+
+      - `fgets` lit la ligne saisie ; `strcspn` trouve le saut de ligne pour
+        pouvoir le retirer.
+      - `strlen` mesure l'entrée. La longueur est peut-être vérifiée.
+      - `memcmp` compare 8 octets situés à deux adresses et a renvoyé 15 (pas 0,
+        donc ils diffèrent). L'une des adresses (`0x7ff...`) est sur la pile ;
+        l'autre, `0x402010`, est une adresse fixe à l'intérieur du programme. Le
+        texte `abcdefgh` n'est pas passé directement à `memcmp`, donc quelque
+        chose l'a modifié avant. (`memcmp` prend trois arguments ; ltrace en a
+        deviné un quatrième, `16`, qui n'est qu'un résidu sans signification.)
+
+      **Hypothèse :** le programme transforme les 8 caractères saisis et compare
+      le résultat à 8 octets stockés en `0x402010`.
+
+      ## Étape 2 : trouver main
+
+      ```
+      $ readelf -h toylock-stripped        (excerpt)
+        Type:                              EXEC (Executable file)
+        Entry point address:               0x4010f0
+      ```
+
+      ```
+      $ objdump -d -M intel toylock-stripped        (excerpt, from 0x4010f0)
+        4010f0:       f3 0f 1e fa             endbr64
+        4010f4:       31 ed                   xor    ebp,ebp
+        4010f6:       49 89 d1                mov    r9,rdx
+        4010f9:       5e                      pop    rsi
+        4010fa:       48 89 e2                mov    rdx,rsp
+        4010fd:       48 83 e4 f0             and    rsp,0xfffffffffffffff0
+        401101:       50                      push   rax
+        401102:       54                      push   rsp
+        401103:       45 31 c0                xor    r8d,r8d
+        401106:       31 c9                   xor    ecx,ecx
+        401108:       48 c7 c7 ac 12 40 00    mov    rdi,0x4012ac
+        40110f:       ff 15 c3 2e 00 00       call   QWORD PTR [rip+0x2ec3]        # 403fd8 <fgets@plt+0x2ef8>
+        401115:       f4                      hlt
+      ```
+
+      `mov rdi,0x4012ac`, puis `call`, puis `hlt` : **`main` est en `0x4012ac`**.
+      L'étiquette `<fgets@plt+0x2ef8>` est l'un des noms inventés par objdump.
+      L'appel passe en réalité par l'emplacement situé en `0x403fd8`, et
+      `readelf -r` confirme que cet emplacement appartient à
+      `__libc_start_main` :
+
+      ```
+      $ readelf -r toylock-stripped | grep 403fd8
+      000000403fd8  000100000006 R_X86_64_GLOB_DAT 0000000000000000 __libc_start_main@GLIBC_2.34 + 0
+      ```
+
+      ## Étape 3 : analyse statique avec Ghidra
+
+      Voici la sortie du décompilateur de Ghidra (capturée avec le script
+      headless de « Ghidra et gdb dans ce dojo » ; le panneau Decompile de
+      l'interface graphique montre la même chose). Ghidra appelle `main`
+      `FUN_004012ac`, d'après son adresse :
+
+      ```c
+      undefined8 FUN_004012ac(void)
+
+      {
+        int iVar1;
+        char *pcVar2;
+        undefined8 uVar3;
+        size_t sVar4;
+        char local_48 [64];
+
+        printf("Password: ");
+        pcVar2 = fgets(local_48,0x40,stdin);
+        if (pcVar2 == (char *)0x0) {
+          uVar3 = 1;
+        }
+        else {
+          sVar4 = strcspn(local_48,"\n");
+          local_48[sVar4] = '\0';
+          iVar1 = FUN_0040124b(local_48);
+          if (iVar1 == 0) {
+            puts("Wrong.");
+          }
+          else {
+            puts("Door open.");
+          }
+          uVar3 = 0;
+        }
+        return uVar3;
+      }
+      ```
+
+      Lecture de haut en bas : lire jusqu'à 64 octets dans `local_48`, retirer
+      le saut de ligne, appeler `FUN_0040124b` avec le texte saisi. Si elle
+      renvoie 0, « Wrong. » ; sinon « Door open. ». `FUN_0040124b` est donc la
+      fonction de vérification. Dans l'interface graphique, ce serait le moment
+      d'appuyer sur **L** dessus et de la renommer `check`.
+
+      ```c
+      bool FUN_0040124b(char *param_1)
+
+      {
+        int iVar1;
+        size_t sVar2;
+        bool bVar3;
+        undefined1 local_10 [8];
+
+        sVar2 = strlen(param_1);
+        if (sVar2 == 8) {
+          FUN_004011d6(param_1,local_10,8);
+          iVar1 = memcmp(local_10,&DAT_00402010,8);
+          bVar3 = iVar1 == 0;
+        }
+        else {
+          bVar3 = false;
+        }
+        return bVar3;
+      }
+      ```
+
+      Cela concorde avec l'hypothèse tirée de ltrace. Le mot de passe doit faire
+      exactement 8 caractères. `FUN_004011d6` reçoit le texte saisi, un tampon de
+      8 octets `local_10` et le nombre 8 ; le tampon est ensuite comparé aux
+      8 octets situés en `0x402010` (`DAT_00402010` est le nom que Ghidra donne à
+      « des données à cette adresse »). `FUN_004011d6` remplit donc le tampon à
+      partir de l'entrée : c'est l'étape d'encodage.
+
+      ```c
+      void FUN_004011d6(long param_1,long param_2,int param_3)
+
+      {
+        int local_c;
+
+        for (local_c = 0; local_c < param_3; local_c = local_c + 1) {
+          *(char *)(param_2 + local_c) =
+               (char)local_c + *(char *)(param_1 + local_c) ^ (&DAT_00402008)[local_c % 4];
+        }
+        return;
+      }
+      ```
+
+      Renommer mentalement : `param_1` devient `in`, `param_2` devient `out`,
+      `param_3` devient `n`, `local_c` devient `i`, `DAT_00402008` devient `KEY`.
+      La ligne se lit alors :
+
+      ```c
+      out[i] = (i + in[i]) ^ KEY[i % 4];
+      ```
+
+      Le C effectue `+` avant `^`, donc l'addition a lieu en premier.
+      `KEY[i % 4]` est une **table de correspondance à 4 entrées** située en
+      `0x402008` : la position 0 utilise `KEY[0]`, la position 4 utilise de
+      nouveau `KEY[0]`.
+
+      **Confronter le décompilateur à l'assembleur** quand cela compte. Voici la
+      même boucle vue par objdump (extrait ; les étiquettes `<fgets@plt+...>`
+      inventées par objdump sont laissées telles quelles) :
+
+      ```
+        4011e9:       c7 45 fc 00 00 00 00    mov    DWORD PTR [rbp-0x4],0x0
+        4011f0:       eb 4d                   jmp    40123f <fgets@plt+0x15f>
+        4011f2:       8b 45 fc                mov    eax,DWORD PTR [rbp-0x4]
+        4011f5:       48 63 d0                movsxd rdx,eax
+        4011f8:       48 8b 45 e8             mov    rax,QWORD PTR [rbp-0x18]
+        4011fc:       48 01 d0                add    rax,rdx
+        4011ff:       0f b6 00                movzx  eax,BYTE PTR [rax]
+        401202:       89 c2                   mov    edx,eax
+        401204:       8b 45 fc                mov    eax,DWORD PTR [rbp-0x4]
+        401207:       01 d0                   add    eax,edx
+        401209:       89 c1                   mov    ecx,eax
+        40120b:       8b 55 fc                mov    edx,DWORD PTR [rbp-0x4]
+        40120e:       89 d0                   mov    eax,edx
+        401210:       c1 f8 1f                sar    eax,0x1f
+        401213:       c1 e8 1e                shr    eax,0x1e
+        401216:       01 c2                   add    edx,eax
+        401218:       83 e2 03                and    edx,0x3
+        40121b:       29 c2                   sub    edx,eax
+        40121d:       89 d0                   mov    eax,edx
+        40121f:       48 98                   cdqe
+        401221:       0f b6 80 08 20 40 00    movzx  eax,BYTE PTR [rax+0x402008]
+        401228:       31 c1                   xor    ecx,eax
+        40122a:       8b 45 fc                mov    eax,DWORD PTR [rbp-0x4]
+        40122d:       48 63 d0                movsxd rdx,eax
+        401230:       48 8b 45 e0             mov    rax,QWORD PTR [rbp-0x20]
+        401234:       48 01 d0                add    rax,rdx
+        401237:       89 ca                   mov    edx,ecx
+        401239:       88 10                   mov    BYTE PTR [rax],dl
+        40123b:       83 45 fc 01             add    DWORD PTR [rbp-0x4],0x1
+        40123f:       8b 45 fc                mov    eax,DWORD PTR [rbp-0x4]
+        401242:       3b 45 dc                cmp    eax,DWORD PTR [rbp-0x24]
+        401245:       7c ab                   jl     4011f2 <fgets@plt+0x112>
+      ```
+
+      Ligne par ligne, par groupes :
+
+      - `4011e9` à `4011f0` : `i = 0` (`i` se trouve en `[rbp-0x4]`), puis saut
+        vers la condition en `40123f`.
+      - `4011f2` à `4011ff` : `rax = in + i`, puis lecture d'**un octet** à cet
+        endroit : `eax = in[i]`. (`in` a été sauvegardé en `[rbp-0x18]` au début
+        de la fonction.)
+      - `401202` à `401209` : `ecx = i + in[i]`.
+      - `40120b` à `40121f` : `eax = i % 4` (le motif `and edx,0x3`).
+      - `401221` : `eax = KEY[i % 4]`, un octet de la table située en `0x402008`.
+      - `401228` : `ecx = ecx ^ eax` : le XOR.
+      - `40122a` à `401239` : écriture de l'octet de poids faible de `ecx` (`dl`)
+        dans `out[i]`.
+      - `40123b` à `401245` : `i = i + 1` ; retour en `4011f2` tant que `i < n`
+        (`jl`, donc exactement `n` tours). `n` a été sauvegardé en `[rbp-0x24]`.
+
+      Même règle que celle de Ghidra. Passons aux données. `KEY` est en
+      `0x402008` (4 octets) et la réponse stockée en `0x402010` (8 octets, d'après
+      `memcmp`) :
+
+      ```
+      $ objdump -s -j .rodata toylock-stripped
+
+      toylock-stripped:     file format elf64-x86-64
+
+      Contents of section .rodata:
+       402000 01000200 00000000 1337427f 00000000  .........7B.....
+       402010 63553219 76472905 50617373 776f7264  cU2.vG).Password
+       402020 3a20000a 00446f6f 72206f70 656e2e00  : ...Door open..
+       402030 57726f6e 672e00                      Wrong..
+      ```
+
+      La ligne qui commence par `402000` couvre les adresses `0x402000` à
+      `0x40200f`. `0x402008` se trouve 8 octets plus loin : sauter
+      `01000200 00000000`, et les quatre octets suivants sont la clé,
+      `13 37 42 7f`. Les octets stockés ouvrent la ligne suivante :
+      `63 55 32 19 76 47 29 05`.
+
+      ## Étape 4 : analyse dynamique avec gdb
+
+      L'analyse statique a fourni une règle. Reste à la voir à l'œuvre, pour
+      s'assurer qu'elle a été bien lue. On s'arrête sur le `xor` (`0x401228`) et
+      on affiche les deux opérandes. L'entrée est `abcdefgh`, lue depuis un
+      fichier. (Capture réalisée avec `gdb -nx -batch`, qui désactive pwndbg pour
+      raccourcir la sortie ; chaque commande est montrée avant sa sortie, et
+      deux lignes `[Thread debugging ...]` que gdb affiche après `run` ont été
+      coupées. À l'écran, les panneaux de pwndbg apparaissent en plus.)
+
+      ```
+      $ echo abcdefgh > /tmp/guess.txt
+      $ gdb -q ./toylock-stripped
+      (gdb) break *0x401228
+      Breakpoint 1 at 0x401228
+      (gdb) run < /tmp/guess.txt
+      Breakpoint 1, 0x0000000000401228 in ?? ()
+      (gdb) x/1i $pc
+      => 0x401228:    xor    ecx,eax
+      (gdb) p/x $eax
+      $1 = 0x13
+      (gdb) p/x $ecx
+      $2 = 0x61
+      (gdb) continue
+      Breakpoint 1, 0x0000000000401228 in ?? ()
+      (gdb) p/x $eax
+      $3 = 0x37
+      (gdb) continue
+      Breakpoint 1, 0x0000000000401228 in ?? ()
+      (gdb) p/x $eax
+      $4 = 0x42
+      ```
+
+      Tour 0 : `ecx` vaut `0x61` (`'a'` plus 0) et `eax` vaut `KEY[0] = 0x13`. Les
+      tours 1 et 2 amènent `0x37` et `0x42` : le programme parcourt la table,
+      comme prévu. (`?? ()` signifie que gdb n'a pas de nom de fonction pour
+      cette adresse, parce que le programme est dépouillé de ses symboles.)
+
+      Ensuite, s'arrêter sur l'appel à `memcmp` (`0x40129d`) et examiner les deux
+      tampons. `rdi` et `rsi` contiennent ses deux premiers arguments :
+
+      ```
+      (gdb) delete
+      (gdb) break *0x40129d
+      Breakpoint 2 at 0x40129d
+      (gdb) continue
+      Breakpoint 2, 0x000000000040129d in ?? ()
+      (gdb) x/1i $pc
+      => 0x40129d:    call   0x4010d0 <memcmp@plt>
+      (gdb) x/8bx $rdi
+      0x7fffffffeb38: 0x72    0x54    0x27    0x18    0x7a    0x5c    0x2f    0x10
+      (gdb) x/8bx $rsi
+      0x402010:       0x63    0x55    0x32    0x19    0x76    0x47    0x29    0x05
+      ```
+
+      Vérifier le premier octet à la main : `('a' + 0) ^ 0x13 = 0x61 ^ 0x13 = 0x72`.
+      Il correspond au premier octet de l'entrée brouillée. La règle est
+      confirmée.
+
+      **Modifier un registre.** Juste après le retour de `memcmp`, `check`
+      exécute `test eax,eax` en `0x4012a2` : `eax` ne vaut 0 que si les tampons
+      étaient identiques. Dans une nouvelle session gdb, s'arrêter à cet
+      endroit, écraser `eax`, puis continuer :
+
+      ```
+      (gdb) break *0x4012a2
+      Breakpoint 1 at 0x4012a2
+      (gdb) run < /tmp/guess.txt
+      Breakpoint 1, 0x00000000004012a2 in ?? ()
+      (gdb) x/1i $pc
+      => 0x4012a2:    test   eax,eax
+      (gdb) p $eax
+      $1 = 15
+      (gdb) set $eax = 0
+      (gdb) p $eax
+      $2 = 0
+      (gdb) continue
+      Password: Door open.
+      [Inferior 1 (process 30) exited normally]
+      ```
+
+      Avec le mauvais mot de passe, la porte s'est ouverte. Cela prouve que le
+      point de décision a été trouvé. Cela n'a **pas** donné le mot de passe, et
+      dans la plupart des défis cela ne donnerait pas non plus le flag, car un
+      programme démarré par gdb perd son droit de lire `/flag`.
+
+      ## Étape 5 : transformer la règle en script
+
+      Le programme a calculé `out[i] = (in[i] + i) ^ KEY[i % 4]` et comparé `out`
+      aux octets stockés. Annuler l'opération dans l'ordre inverse : XOR d'abord,
+      puis soustraction de `i`.
+
+      ```python
+      # Undo toylock's scramble: out[i] = (in[i] + i) ^ KEY[i % 4]
+      key = bytes.fromhex("1337427f")              # the 4-byte table at 0x402008
+      secret = bytes.fromhex("6355321976472905")   # the 8 bytes at 0x402010
+
+      password = []
+      for i, b in enumerate(secret):
+          x = b ^ key[i % 4]          # undo the XOR first (it was done last)
+          x = (x - i) & 0xff          # then undo "+ i", keeping one byte
+          password.append(x)
+
+      print(bytes(password).decode())
+      ```
+
+      ```
+      $ python3 undo_toylock.py
+      pancakes
+      ```
+
+      ## Étape 6 : confirmer sur le vrai programme
+
+      ```
+      $ python3 undo_toylock.py | ./toylock-stripped
+      Password: Door open.
+      ```
+
+      Terminé : le programme lui-même a accepté la réponse.
+
+      ## Le code source, dévoilé
+
+      ```c
+      #include <stdio.h>
+      #include <string.h>
+
+      static const unsigned char KEY[4] = { 0x13, 0x37, 0x42, 0x7f };
+      static const unsigned char SECRET[8] = {
+          0x63, 0x55, 0x32, 0x19, 0x76, 0x47, 0x29, 0x05
+      };
+
+      static void scramble(const char *in, unsigned char *out, int n)
+      {
+          for (int i = 0; i < n; i++)
+              out[i] = (in[i] + i) ^ KEY[i % 4];
+      }
+
+      int check(const char *guess)
+      {
+          unsigned char buf[8];
+
+          if (strlen(guess) != 8)
+              return 0;
+          scramble(guess, buf, 8);
+          return memcmp(buf, SECRET, 8) == 0;
+      }
+
+      int main(void)
+      {
+          char line[64];
+
+          printf("Password: ");
+          if (!fgets(line, sizeof line, stdin))
+              return 1;
+          line[strcspn(line, "\n")] = '\0';
+          if (check(line))
+              puts("Door open.");
+          else
+              puts("Wrong.");
+          return 0;
+      }
+      ```
+
+      Compilé avec les mêmes options que les défis de ce module, puis dépouillé
+      de ses symboles :
+
+      ```bash
+      gcc -O0 -fno-stack-protector -no-pie -fno-pie -o toylock toylock.c
+      cp toylock toylock-stripped
+      strip toylock-stripped
+      ```
+
+      Pour reproduire l'exemple, enregistrer le code source sous `~/toylock.c` et
+      lancer ces trois commandes dans le répertoire personnel. Si les adresses
+      obtenues diffèrent de celles ci-dessus, se fier aux adresses obtenues.
+
+  - name: "Lire les sorties des outils (How to read the output)"
+    type: markdown
+    content: |
+      ## objdump -d -M intel
+
+      ```
+        401221:       0f b6 80 08 20 40 00    movzx  eax,BYTE PTR [rax+0x402008]
+        ^^^^^^        ^^^^^^^^^^^^^^^^^^^^    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        address       the instruction's       the instruction, Intel syntax:
+        (hex)         raw bytes (hex)         DESTINATION first, then SOURCE
+      ```
+
+      Les octets bruts sont ce que lit le processeur. On peut généralement les
+      ignorer, mais la constante `0x402008` y est visible à l'envers
+      (`08 20 40 00`) : x86-64 fonctionne en **petit-boutisme** (little-endian)
+      et stocke d'abord l'octet de poids faible d'un nombre.
+
+      Le texte après `#` est un commentaire d'objdump, souvent l'adresse
+      à laquelle aboutit un opérande relatif à `rip`. Le texte entre `< >` est
+      le symbole connu le plus proche, souvent faux dans un programme dépouillé
+      de ses symboles (stripped).
+
+      ## Opérandes mémoire
+
+      Les crochets signifient « la mémoire à cette adresse ». Le mot placé devant
+      indique le nombre d'octets :
+
+      | mot | octets | type C approximatif |
+      |---|---|---|
+      | `BYTE PTR` | 1 | `char` |
+      | `WORD PTR` | 2 | `short` |
+      | `DWORD PTR` | 4 | `int` |
+      | `QWORD PTR` | 8 | `long`, tout pointeur |
+
+      - `DWORD PTR [rbp-0x4]` : les 4 octets qui commencent 4 octets sous `rbp`.
+        En `-O0`, les variables locales se trouvent à des distances fixes sous
+        `rbp`.
+      - `BYTE PTR [rax+0x402008]` : un octet à l'adresse `0x402008 + rax`, une
+        lecture dans une table.
+      - `lea rax,[rbp-0x8]` calcule l'adresse `rbp-0x8` et ne lit **pas** la
+        mémoire. C'est ainsi que le code obtient un pointeur vers un tampon
+        local.
+      - `movzx` lit une petite valeur et remplit le reste du registre avec des
+        zéros. `movsxd` copie une valeur signée de 4 octets dans un registre de
+        8 octets.
+
+      Le cadre de pile (stack frame) de `check` dans l'exemple détaillé :
+
+      ```
+       higher addresses
+         rbp+0x8    return address (where check goes back to in main)
+         rbp        saved rbp of main
+         rbp-0x8    buf[0] .. buf[7]       8 bytes; Ghidra calls it local_10
+         rbp-0x10   (unused)
+         rbp-0x18   copy of the guess pointer (rdi, saved at entry)
+         rbp-0x20   <- rsp, after sub rsp,0x20
+       lower addresses
+      ```
+
+      Le `local_10` de Ghidra et le `rbp-0x8` d'objdump désignent les mêmes
+      octets. Ghidra mesure à partir de la position du pointeur de pile (stack
+      pointer) avant le `push rbp` de la fonction, soit 8 octets plus haut que
+      `rbp` ; ses nombres sont donc plus grands de 8 dans les fonctions comme
+      celle-ci.
+
+      ## Les noms de Ghidra
+
+      | nom | signification |
+      |---|---|
+      | `FUN_004011d6` | une fonction en `0x4011d6` sans symbole |
+      | `DAT_00402010` | des données en `0x402010` |
+      | `PTR_..._00403fd8` | une adresse stockée (pointeur) en `0x403fd8` |
+      | `param_1`, `param_2` | les arguments de la fonction, dans l'ordre |
+      | `local_10` | une variable locale sur la pile (voir ci-dessus) |
+      | `iVar1`, `uVar3`, `sVar2`, `bVar3`, `pcVar2` | des valeurs que Ghidra a créées pour contenir un résultat : `i` entier (int), `u` non signé ou inconnu, `s` `size_t`, `b` booléen, `pc` pointeur vers char |
+      | `undefined8`, `undefined1` | « 8 octets (ou 1 octet) de quelque chose, de type inconnu » |
+
+      Le décompilateur devine les types et peut afficher des expressions
+      correctes mais difficiles à lire. Lire avec attention autour de `^`, de
+      `<<` et des conversions de type (casts), et confirmer dans l'assembleur ou
+      dans gdb quand la réponse en dépend.
+
+      ## objdump -s (les octets bruts d'une section)
+
+      ```
+       402000 01000200 00000000 1337427f 00000000  .........7B.....
+       ^^^^^^ ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^
+       start  16 bytes, in groups of 4             the same bytes as text
+       address                                     ('.' = not printable)
+      ```
+
+      Les octets sont dans l'ordre de la mémoire. Pour trouver un tableau,
+      compter les octets depuis le début de la ligne jusqu'à l'adresse du
+      tableau : chaque paire de chiffres hexadécimaux représente un octet.
+
+      ## La commande x de gdb
+
+      `x/NFU ADDRESS` signifie « examiner N unités de taille U, affichées au
+      format F ».
+
+      | F | format | U | taille de l'unité |
+      |---|---|---|---|
+      | `x` | hexadécimal | `b` | 1 octet |
+      | `d` | décimal | `h` | 2 octets |
+      | `s` | chaîne de caractères | `w` | 4 octets |
+      | `i` | instruction | `g` | 8 octets |
+
+      Les mêmes 8 octets, la table `KEY` du programme jouet et les 4 octets nuls
+      qui la suivent, de trois façons :
+
+      ```
+      (gdb) x/8bx 0x402008
+      0x402008:       0x13    0x37    0x42    0x7f    0x00    0x00    0x00    0x00
+      (gdb) x/2wx 0x402008
+      0x402008:       0x7f423713      0x00000000
+      (gdb) x/1gx 0x402008
+      0x402008:       0x000000007f423713
+      (gdb) x/s 0x402018
+      0x402018:       "Password: "
+      ```
+
+      `x/8bx` montre les octets dans l'ordre de la mémoire. `x/2wx` et `x/1gx`
+      les regroupent en nombres et, à cause du petit-boutisme, le premier octet
+      (`0x13`) devient les deux **derniers** chiffres hexadécimaux. Pour recopier
+      des octets depuis la mémoire, utiliser la forme `b`.
+
+  - name: "Glossaire (Glossary)"
+    type: markdown
+    content: |
+      - **adresse** (address) : un nombre qui désigne un octet de la mémoire.
+      - **registres d'arguments** (argument registers) : `rdi`, `rsi`, `rdx`,
+        `rcx`, `r8`, `r9`, qui contiennent les six premiers arguments d'une
+        fonction sous Linux x86-64. `rax`/`eax` contient la valeur de retour.
+      - **attacher** (attach) : faire prendre à gdb le contrôle d'un processus
+        déjà en cours d'exécution.
+      - **binaire** (binary) : un fichier de programme compilé (par opposition au
+        code source).
+      - **point d'arrêt** (breakpoint) : un endroit où le débogueur arrête le
+        programme.
+      - **décoder / encoder** (decode / encode) : retransformer des octets
+        brouillés en données lisibles / l'inverse. Ici, une simple règle
+        réversible, pas du vrai chiffrement.
+      - **décompilateur** (decompiler) : un outil qui transforme du code machine
+        en C approximatif (Ghidra).
+      - **désassembleur** (disassembler) : un outil qui transforme du code
+        machine en texte assembleur (`objdump`).
+      - **analyse dynamique** (dynamic analysis) : étudier un programme en
+        l'exécutant et en l'observant.
+      - **ELF** : le format de fichier des programmes Linux.
+      - **point d'entrée** (entry point) : l'adresse à laquelle un programme
+        commence à s'exécuter ; affichée par `readelf -h`.
+      - **pointeur de fonction** (function pointer) : l'adresse stockée d'une
+        fonction, appelée par l'intermédiaire d'un registre (un **appel
+        indirect**, indirect call).
+      - **hex (hexadécimal)** : base 16, chiffres `0` à `9` et `a` à `f` ; `0x`
+        le signale. Deux chiffres hexadécimaux font un octet.
+      - **valeur immédiate** (immediate) : une constante écrite dans une
+        instruction, comme `0x3` dans `and edx,0x3`.
+      - **indice** (index) : la position d'un élément dans un tableau ou une
+        table.
+      - **`__libc_start_main`** : la fonction de la bibliothèque C que `_start`
+        appelle ; elle appelle `main`.
+      - **petit-boutisme** (little-endian) : stocker en mémoire d'abord l'octet
+        de poids faible d'un nombre.
+      - **table de correspondance** (lookup table) : un tableau de constantes
+        stocké que le code lit à une position calculée.
+      - **compteur de boucle** (loop counter) : la variable (souvent `i`) qui
+        compte les tours d'une boucle.
+      - **non-PIE / PIE** : un programme chargé à une adresse fixe / à une
+        adresse aléatoire à chaque exécution.
+      - **processus / PID** (process / PID) : une copie en cours d'exécution d'un
+        programme / le numéro par lequel Linux la désigne.
+      - **pwndbg** : une extension grâce à laquelle gdb affiche automatiquement
+        les registres, la pile et le code.
+      - **radare2 (`r2`)** : un outil de rétro-ingénierie en ligne de commande ;
+        `pdg` y exécute le décompilateur de Ghidra.
+      - **registre** (register) : un petit emplacement de stockage rapide à
+        l'intérieur du processeur (`rax`, `rdi`, ...).
+      - **`.rodata`** : la section d'un programme qui contient les données en
+        lecture seule : constantes, chaînes de caractères, tables.
+      - **rétro-ingénierie** (reverse engineering) : déterminer comment un
+        programme fonctionne à partir du programme lui-même.
+      - **setuid** : un droit de fichier qui fait s'exécuter un programme avec
+        les droits de son propriétaire ; ici, de quoi lire `/flag`.
+      - **pile** (stack) : la mémoire où une fonction conserve ses variables
+        locales ; `rbp` repère la partie qui revient à la fonction courante.
+      - **`_start`** : le code de démarrage situé au point d'entrée.
+      - **analyse statique** (static analysis) : étudier un programme en le
+        lisant sans l'exécuter.
+      - **dépouillé de ses symboles** (stripped) : dont la table des symboles a
+        été supprimée.
+      - **symbole** (symbol) : un nom attaché à une adresse (`main`, `KEY`).
+      - **`.text`** : la section d'un programme qui contient ses instructions.
+      - **XOR** : OU exclusif ; un bit vaut 1 là où les deux entrées diffèrent.
+        Appliquer deux fois le même XOR l'annule.
+
+  - name: "Erreurs fréquentes et suite du parcours (Common mistakes, and where to go next)"
+    type: markdown
+    content: |
+      ## Erreurs fréquentes
+
+      - **Se fier aux étiquettes `<name+0x...>` d'objdump dans un programme
+        dépouillé de ses symboles (stripped).** Utiliser l'adresse. Le nom n'est
+        qu'une supposition.
+      - **Utiliser les nombres de la copie de quelqu'un d'autre.** Chaque défi
+        existe en plusieurs versions aux constantes différentes. Seul compte le
+        programme présent dans son propre `/challenge`.
+      - **Annuler les étapes dans le mauvais ordre.** Si le programme a
+        additionné puis appliqué un XOR, il faut d'abord appliquer le XOR, puis
+        soustraire.
+      - **Oublier `& 0xff` en Python.** Les nombres Python ne rebouclent jamais ;
+        les octets du programme, si.
+      - **Se tromper d'un tour sur la longueur de la boucle.** `jl` signifie
+        `i < N` (N tours) ; `jle` signifie `i <= N` (N + 1 tours).
+      - **Compter les octets de `.rodata` depuis le début de la ligne** au lieu
+        de partir de l'adresse du tableau lui-même.
+      - **Lire la sortie de `x/gx` ou `x/wx` comme des octets.** Le
+        petit-boutisme (little-endian) les inverse. Utiliser `x/Nbx` pour
+        recopier des octets.
+      - **`break 0x401228` sans le `*`.** gdb cherche alors une fonction portant
+        ce nom. Utiliser `break *0x401228`.
+      - **Attendre le flag en exécutant le programme sous gdb.** Le débogueur
+        (debugger) retire le droit de lire `/flag`. Apprendre dans gdb, puis
+        lancer le programme normalement. (gdb-runtime fait exception ; son
+        README explique pourquoi.)
+      - **Croire le décompilateur (decompiler) plutôt que le programme.** Le C
+        de Ghidra est une supposition. Quand une réponse dépend d'un détail,
+        vérifier l'assembleur ou l'observer dans gdb.
+      - **Renoncer à comprendre la boucle et deviner.** Noter ce qu'un tour fait
+        à un octet, le vérifier à la main sur le premier octet (comme dans
+        l'exemple détaillé), puis écrire le script.
+
+      ## Suite du parcours
+
+      - [Dojo Program Security de pwn.college](https://pwn.college/program-security/) :
+        son module **Reverse Engineering** est l'étape suivante, avec beaucoup
+        plus de niveaux de type crackme.
+      - Le cours de Ghidra est déjà installé : ouvrir
+        `/opt/ghidra/docs/GhidraClass/Beginner/` dans l'espace de travail
+        (workspace) Desktop, et garder `/opt/ghidra/docs/CheatSheet.html` ouvert
+        pendant le travail.
+      - [Beej's Quick Guide to GDB](https://beej.us/guide/bggdb/) : un court
+        tutoriel sur gdb.
+      - [Reverse Engineering for Beginners](https://beginners.re/) de Dennis
+        Yurichev : un livre gratuit qui montre ce que devient le C, compilateur
+        par compilateur.
+      - [Compiler Explorer](https://godbolt.org/) : écrire du C et voir
+        l'assembleur à côté. Choisir x86-64 gcc avec `-O0 -masm=intel` pour
+        correspondre à ce module.
+      - [crackmes.one](https://crackmes.one/) : de petits programmes
+        d'entraînement créés par d'autres personnes, classés par difficulté.

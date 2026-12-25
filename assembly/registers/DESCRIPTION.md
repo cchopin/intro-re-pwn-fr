@@ -1,0 +1,1 @@
+Le programme conserve un nombre, le modifie en quatre étapes, puis demande le résultat final. Lire les étapes dans l'assembleur du programme, faire le calcul soi-même et saisir la réponse en hexadécimal.

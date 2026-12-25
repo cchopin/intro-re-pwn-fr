@@ -1,0 +1,1 @@
+Le programme lit une liste de nombres dans un tableau local et n'en vérifie qu'un seul. Utiliser les décalages de pile visibles dans l'assembleur pour déterminer quelle position de l'entrée est celle qui compte.

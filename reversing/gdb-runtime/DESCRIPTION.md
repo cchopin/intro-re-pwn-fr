@@ -1,0 +1,1 @@
+Attacher GDB à un processus de travail (worker) sans privilèges, s'arrêter sur une comparaison en cours d'exécution, puis modifier le registre d'entrée pour qu'il corresponde à la valeur qui n'existe qu'à l'exécution.

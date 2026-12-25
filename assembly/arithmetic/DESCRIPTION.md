@@ -1,0 +1,1 @@
+Le programme combine trois nombres fournis en entrée à l'aide d'une courte formule, puis compare le résultat à une cible. Retrouver la formule dans l'assembleur et choisir des nombres qui atteignent la cible.

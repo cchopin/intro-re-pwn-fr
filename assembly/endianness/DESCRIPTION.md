@@ -1,0 +1,1 @@
+Le programme cache en lui un nombre de 64 bits et demande de le saisir. Les octets se trouvent en mémoire dans un ordre qui peut surprendre. Les retrouver, les remettre dans le bon ordre et saisir le nombre en hexadécimal.

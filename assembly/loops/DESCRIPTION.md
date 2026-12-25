@@ -1,0 +1,1 @@
+Le programme répète un petit calcul un certain nombre de fois, choisi par l'utilisateur, puis compare la valeur finale à une cible. Retrouver le calcul à partir de l'assembleur et déterminer combien de répétitions atteignent la cible.

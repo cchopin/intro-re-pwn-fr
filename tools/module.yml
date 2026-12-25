@@ -1,0 +1,699 @@
+name: "Regarder à l'intérieur des programmes (Looking Inside Programs)"
+description: |
+  Utiliser les outils Linux standard pour identifier des fichiers, trouver du
+  texte, inspecter la mémoire, tracer un comportement et lire du désassemblage.
+challenges:
+  - id: inspector-strings
+    name: "Trouver des chaînes de caractères (Find Strings)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: tools
+      challenge: inspector-strings
+  - id: inspector-mem
+    name: "Inspecter la mémoire (Inspect Memory)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: tools
+      challenge: inspector-mem
+  - id: inspector-fd
+    name: "Inspecter les descripteurs de fichiers (Inspect File Descriptors)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: tools
+      challenge: inspector-fd
+  - id: inspector-tree
+    name: "Inspecter un arbre de processus (Inspect a Process Tree)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: tools
+      challenge: inspector-tree
+  - id: objdump-disasm
+    name: "Lire le désassemblage avec objdump (Read Disassembly with objdump)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: tools
+      challenge: objdump-disasm
+  - id: file-readout
+    name: "Identifier un binaire (Identify a Binary)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: tools
+      challenge: file-readout
+  - id: ltrace-trace
+    name: "Tracer les appels de bibliothèque (Trace Library Calls)"
+    import:
+      dojo: intro-re-pwn~5933fc84
+      module: tools
+      challenge: ltrace-trace
+resources:
+  - name: "Pour commencer : les outils de ce module (Start here: the tools in this module)"
+    type: markdown
+    content: |
+      **Pour commencer.** Ce module apprend à regarder à l'intérieur d'un programme
+      sans lire son code source. Tous les outils présentés ici sont déjà installés
+      sur la machine, et ils resserviront dans chacun des modules suivants. La
+      rétro-ingénierie (reverse engineering) commence par des questions : de quel
+      type de fichier s'agit-il ? Quel texte contient-il ? Que fait-il quand il
+      s'exécute ? Que demande-t-il au système d'exploitation ? Chaque outil répond à
+      l'une de ces questions.
+
+      Les outils se répartissent en deux groupes :
+
+      - Les outils **statiques** examinent le fichier sur le disque et ne
+        l'exécutent jamais : `file`, `readelf`, `strings`, `objdump`.
+      - Les outils **dynamiques** observent un programme pendant qu'il s'exécute :
+        `ps`, `pstree`, `lsof`, `/proc`, `ltrace`, `strace`.
+
+      Commencer par les outils statiques. Ils sont sans danger, puisque rien ne
+      s'exécute. Passer aux outils dynamiques quand le fichier seul ne suffit pas à
+      répondre à la question.
+
+      **Ordre suggéré :** `file-readout`, `inspector-strings`, `objdump-disasm`,
+      `ltrace-trace`, puis `inspector-tree`, `inspector-fd`, `inspector-mem`.
+
+      Les quatre leçons suivantes s'appuient sur un même petit programme, `toy`,
+      qui ne fait pas partie des défis. Chaque sortie affichée provient d'une
+      exécution réelle. Quand un listing est raccourci, une ligne contenant `...`
+      marque la coupure. Les nombres obtenus en pratique (PID, adresses) seront
+      différents. C'est normal et attendu.
+
+  - name: "Programme jouet, processus, PID, descripteurs et /proc (The toy program, processes, PIDs, file descriptors and /proc)"
+    type: markdown
+    content: |
+      **Le programme jouet.** Voici `toy.c`. Il ouvre un fichier, y écrit, affiche
+      un message, compare un argument de la ligne de commande à un mot, puis attend
+      30 secondes pour laisser le temps de l'inspecter.
+
+      ```c
+      #include <stdio.h>
+      #include <string.h>
+      #include <unistd.h>
+
+      int main(int argc, char **argv) {
+          const char *greeting = "hello from the toy program";
+          FILE *f = fopen("/tmp/toy-notes.txt", "w");
+          if (f == NULL) return 1;
+          fprintf(f, "notes\n");
+          printf("%s\n", greeting);
+          if (argc > 1 && strcmp(argv[1], "open-sesame") == 0)
+              puts("the word matched");
+          else
+              puts("the word did not match");
+          if (argc > 2) return 0;          /* second argument: skip the wait */
+          printf("pid %d, waiting 30 seconds\n", getpid());
+          fflush(stdout);
+          sleep(30);
+          fclose(f);
+          return 0;
+      }
+      ```
+
+      Le compiler puis le lancer :
+
+      ```
+      $ gcc -O0 -no-pie -fno-stack-protector -o toy toy.c
+      $ ./toy open-sesame
+      hello from the toy program
+      the word matched
+      pid 23, waiting 30 seconds
+      ```
+
+      (`-O0` désactive l'optimisation, de sorte que le code machine reste proche du
+      C. `-no-pie` fait charger le programme à une adresse fixe, ce qui garde les
+      adresses faciles à lire. Les modules suivants expliquent pourquoi c'est
+      important.)
+
+      Il est possible de compiler soi-même le programme jouet dans l'environnement
+      des défis et de suivre les manipulations au fur et à mesure.
+
+      **Qu'est-ce qu'un processus ?** Un **programme** est un fichier sur le disque.
+      Un **processus** (process) est ce programme pendant qu'il s'exécute : le code
+      du fichier chargé en mémoire, plus tout ce que le système d'exploitation suit
+      à son sujet. Un même programme lancé deux fois donne deux processus distincts.
+
+      **Qu'est-ce qu'un PID ?** Linux attribue à chaque processus un numéro, son
+      **PID** (process ID). Les outils utilisent le PID pour désigner le processus
+      dont ils parlent. Dans la sortie du programme jouet ci-dessus, `pid 23` est le
+      nombre renvoyé par `getpid()`. Chaque processus enregistre aussi le PID du
+      processus qui l'a lancé, son **PPID** (parent PID). Quand le shell lance
+      `./toy`, le shell est le **parent** et `toy` est l'**enfant** (child).
+
+      **Qu'est-ce qu'un descripteur de fichier ?** Quand un processus ouvre un
+      fichier, Linux ne lui remet pas le fichier lui-même. Il lui remet un petit
+      nombre, un **descripteur de fichier** (file descriptor, fd). Le processus
+      utilise ce nombre dans les appels suivants (« écrire ces octets dans le fd
+      3 »). Un nouveau processus démarre avec trois descripteurs déjà ouverts :
+
+      ```
+      fd 0   standard input    where the program reads from  (normally your keyboard)
+      fd 1   standard output   where printf and puts write   (normally your screen)
+      fd 2   standard error    where error messages go
+      fd 3+  files the program opened itself
+      ```
+
+      Le programme jouet a ouvert `/tmp/toy-notes.txt`, il a donc reçu le premier
+      numéro libre, 3.
+
+      **Qu'est-ce qu'une carte mémoire ?** Un processus voit la mémoire comme une
+      longue suite d'octets numérotés. Le numéro d'un octet est son **adresse**,
+      écrite en hexadécimal. Le processus ne possède que certaines plages
+      d'adresses. Chaque plage qu'il possède est un **mappage** (mapping). Un
+      mappage a un début, une fin et des **permissions** : `r` (lecture), `w`
+      (écriture), `x` (exécution, c'est-à-dire que le processeur peut l'exécuter
+      comme du code). Le schéma ci-dessous montre la disposition habituelle
+      (adresses hautes en haut) :
+
+      ```
+      high addresses
+        [stack]            local variables, function return addresses    rw-
+        libc.so.6, ...     shared libraries (printf, puts, strcmp live here)
+                             their code is r-x, their data rw-
+        [heap]             memory from malloc                            rw-
+        program: .data     global variables that have a value            rw-
+        program: .rodata   constants and string literals                 r--
+        program: .text     the program's instructions                    r-x
+      low addresses
+      ```
+
+      À noter, ce qui n'est pas autorisé : dans un programme normal, aucun mappage
+      n'est à la fois inscriptible et exécutable. Les modules suivants expliquent
+      pourquoi c'est important.
+
+      **Qu'est-ce que `/proc` ?** `/proc` ressemble à un dossier, mais il n'est pas
+      stocké sur le disque. C'est une fenêtre que le noyau (kernel, le cœur du
+      système d'exploitation) ouvre sur lui-même. Pour chaque processus en cours
+      d'exécution, il existe un dossier `/proc/<pid>/`. Lire un fichier qui s'y
+      trouve revient à poser une question au noyau et à recevoir la réponse sous
+      forme de texte. Ceux qui servent ici :
+
+      ```
+      /proc/<pid>/maps     the memory map
+      /proc/<pid>/fd/      one entry per open file descriptor
+      /proc/<pid>/exe      a link to the program file being run
+      /proc/<pid>/cmdline  the command line the process was started with
+      /proc/self/...       "my own process": whichever program reads it sees itself
+      ```
+
+      Comme `/proc/self` signifie « celui qui est en train de lire »,
+      `cat /proc/self/maps` affiche la carte mémoire de `cat`, pas celle du shell.
+      Pour examiner un autre processus, il faut utiliser son véritable PID.
+
+  - name: "Observer un processus en cours d'exécution : ps, pstree, lsof, maps (Watching a running process: ps, pstree, lsof, maps)"
+    type: markdown
+    content: |
+      **Examiner un processus en cours d'exécution.** Lancer le programme jouet en
+      arrière-plan pour garder la main sur l'invite de commande. Un `&` à la fin
+      d'une commande fait cela, et `$!` contient le PID de la dernière commande
+      lancée en arrière-plan :
+
+      ```
+      $ ./toy open-sesame > run.txt &
+      $ pid=$!
+      ```
+
+      (La sortie est envoyée dans `run.txt` pour ne pas encombrer l'écran. Ce choix
+      se retrouvera dans le listing `fd` ci-dessous.)
+
+      ### `ps` et `pstree` : qui s'exécute
+
+      ```
+      $ ps -o pid,ppid,cmd -p $pid
+          PID    PPID CMD
+           23       1 ./toy open-sesame
+      ```
+
+      Colonnes : `PID` est le processus, `PPID` son parent, `CMD` la ligne de
+      commande. Ici le parent est le PID 1 parce que le programme jouet a été lancé
+      depuis un script qui était lui-même le PID 1 dans un conteneur. Dans un
+      terminal ordinaire, le PPID est celui du shell.
+
+      `ps -o pid,ppid,cmd --forest` liste tous les processus et indente chaque
+      enfant sous son parent. `pstree -p` dessine le même arbre avec les PID entre
+      parenthèses :
+
+      ```
+      $ pstree -p
+      bash(1)-+-pstree(33)
+              `-toy(23)
+      ```
+
+      Il se lit de gauche à droite : `bash`, PID 1, a deux enfants, `pstree` (la
+      commande qui vient d'être lancée) et `toy`. Quand un défi demande « qui est
+      l'enfant du démon (daemon) », trouver le PID du démon, puis chercher la ligne
+      dont le PPID lui est égal.
+
+      ### `/proc/<pid>/fd` et `lsof` : quels fichiers sont ouverts
+
+      ```
+      $ ls -l /proc/$pid/fd
+      lr-x------ ... 0 -> /dev/null
+      l-wx------ ... 1 -> /tmp/run.txt
+      l-wx------ ... 2 -> /tmp/run.txt
+      l-wx------ ... 3 -> /tmp/toy-notes.txt
+      ```
+
+      (Certaines colonnes ont été retirées pour tenir dans la largeur.) Chaque nom
+      est un numéro de descripteur de fichier. Chacun est un **lien symbolique**
+      (symbolic link, le `l` en début de ligne ; un lien est un fichier qui pointe
+      vers un autre chemin, comme un raccourci). Le texte après `->` est le fichier
+      auquel le descripteur fait référence. Lecture des quatre lignes :
+
+      - Le fd 0 pointe vers `/dev/null`. Dans un terminal, il pointerait vers le
+        terminal.
+      - Les fd 1 et fd 2 pointent vers `/tmp/run.txt`, parce que la sortie y a été
+        redirigée.
+      - Le fd 3 pointe vers `/tmp/toy-notes.txt`, le fichier que le programme jouet
+        a ouvert lui-même.
+
+      Les lettres de permission après `l` indiquent comment il a été ouvert : `r-x` signifie qu'il a été ouvert en lecture, `-wx` en écriture.
+      `readlink /proc/$pid/fd/3` n'affiche que la cible.
+
+      `lsof -p $pid` (« list open files », lister les fichiers ouverts) montre les
+      mêmes faits, et davantage :
+
+      ```
+      $ lsof -p $pid
+      COMMAND PID USER   FD   TYPE DEVICE SIZE/OFF    NODE NAME
+      toy      23 root  cwd    DIR  0,120     4096 1850763 /tmp
+      toy      23 root  txt    REG  0,120    16312 1881351 /tmp/toy
+      toy      23 root  mem    REG   8,64          1734537 /usr/lib/x86_64-linux-gnu/libc.so.6
+      toy      23 root    0r   CHR    1,3      0t0       5 /dev/null
+      toy      23 root    1w   REG  0,120       71 1881680 /tmp/run.txt
+      toy      23 root    3w   REG  0,120        0 1881678 /tmp/toy-notes.txt
+      ```
+
+      (Raccourci.) `FD` est soit un numéro suivi du mode (`3w` signifie fd 3, ouvert
+      en écriture), soit un mot : `cwd` est le répertoire courant, `txt` est le
+      fichier du programme lui-même, et `mem` est un fichier mappé en mémoire (ici,
+      la bibliothèque C). `TYPE` `REG` est un fichier ordinaire, `DIR` un
+      répertoire, `CHR` un périphérique tel que `/dev/null`. `NAME` est le chemin.
+
+      ### `/proc/<pid>/maps` : où se trouve la mémoire
+
+      ```
+      $ cat /proc/$pid/maps
+      00400000-00401000 r--p 00000000 08:40 1881351   /tmp/toy
+      00401000-00402000 r-xp 00001000 08:40 1881351   /tmp/toy
+      00404000-00405000 rw-p 00003000 08:40 1881351   /tmp/toy
+      0d754000-0d775000 rw-p 00000000 00:00 0         [heap]
+      7377fd621000-7377fd624000 rw-p 00000000 00:00 0
+      7377fd64c000-7377fd7d4000 r-xp 00028000 08:40 1734537   /usr/lib/x86_64-linux-gnu/libc.so.6
+      7ffef7778000-7ffef7799000 rw-p 00000000 00:00 0 [stack]
+      ```
+
+      (Raccourci à sept lignes sur 22, et l'espacement de la dernière colonne a été
+      resserré.) Chaque ligne suit le format
+      `START-END PERMISSIONS OFFSET DEVICE INODE NAME` :
+
+      - `START-END` : la première adresse, et l'adresse située juste après le
+        dernier octet. La taille vaut `END - START`. La ligne 2 ci-dessus donne
+        `0x402000 - 0x401000 = 0x1000`, soit 4096 octets.
+      - `PERMISSIONS` : `r-xp` signifie lisible, non inscriptible, exécutable, et
+        `p` pour privé. `r-xp` correspond à du code. `rw-p` à des données. `r--p` à
+        des données en lecture seule.
+      - `OFFSET` : l'endroit du fichier nommé où commence ce morceau. Sans
+        importance pour l'instant.
+      - `DEVICE`, `INODE` : quel fichier sur le disque. `0` signifie aucun fichier.
+      - `NAME` : le fichier, ou un nom spécial comme `[heap]` et `[stack]`. Une
+        ligne **sans nom et d'inode 0** est un mappage **anonyme** : de la mémoire
+        ordinaire qui n'est copiée depuis aucun fichier (la ligne contenant
+        `7377fd621000` ci-dessus).
+
+      Observer la disposition : `/tmp/toy` se trouve à une adresse basse
+      (`0x400000`), parce que la compilation s'est faite avec `-no-pie`. Le tas
+      (heap), les bibliothèques et la pile (stack) sont à d'autres adresses, et
+      leurs valeurs exactes changent à chaque exécution (cette randomisation
+      s'appelle l'ASLR, traitée dans un module ultérieur). `pmap -x $pid`
+      affiche les mêmes plages avec les tailles déjà calculées.
+
+      Une fois terminé, arrêter le programme jouet avec `kill $pid`.
+
+  - name: "Lire un fichier sans l'exécuter (Reading a file without running it: file, readelf, strings, objdump)"
+    type: markdown
+    content: |
+      **Examiner un fichier sans l'exécuter.** Ces quatre outils travaillent sur un
+      fichier présent sur le disque. Rien de ce que contient le fichier ne
+      s'exécute. Tout ce qui suit provient de `toy`.
+
+      ### `file` : qu'est-ce que c'est ?
+
+      ```
+      $ file toy
+      toy: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), dynamically linked,
+      interpreter /lib64/ld-linux-x86-64.so.2, BuildID[sha1]=c508...9a, for GNU/Linux
+      3.2.0, not stripped
+      ```
+
+      (Réparti sur plusieurs lignes, et le BuildID est raccourci.) `file` lit les
+      premiers octets et nomme le format. Lecture morceau par morceau :
+
+      - `ELF` est le format Linux des programmes compilés. `64-bit` et `x86-64`
+        indiquent la famille de processeur. `LSB` signifie que les octets d'un
+        nombre sont stockés en commençant par l'octet de poids faible
+        (**petit-boutisme**, little endian).
+      - `executable` est le type de fichier. Une bibliothèque partagée indique
+        `shared object`, et un fichier `.o` à moitié construit indique
+        `relocatable`.
+      - `dynamically linked` signifie qu'il utilise des bibliothèques (comme la
+        bibliothèque C) chargées à son démarrage. `interpreter ...` est l'assistant
+        qui les charge.
+      - `not stripped` signifie que les noms de fonctions sont toujours dans le
+        fichier. Un fichier *dépouillé de ses symboles* (stripped) n'en contient
+        plus, ce qui le rend plus difficile à lire.
+
+      ### `readelf -h` : l'en-tête ELF
+
+      ```
+      $ readelf -h toy
+      ELF Header:
+        Magic:   7f 45 4c 46 02 01 01 00 00 00 00 00 00 00 00 00
+        Class:                             ELF64
+        Data:                              2's complement, little endian
+        OS/ABI:                            UNIX - System V
+        Type:                              EXEC (Executable file)
+        Machine:                           Advanced Micro Devices X86-64
+        Entry point address:               0x401150
+        ...
+      ```
+
+      (Raccourci.) L'**en-tête** (header) est la table située tout au début du
+      fichier.
+
+      - `Magic` commence par `7f 45 4c 46`, c'est-à-dire l'octet `0x7f` suivi des
+        lettres `E`, `L`, `F`. Tout fichier ELF commence ainsi.
+      - `Type` est la ligne à regarder en premier. `EXEC` est un exécutable. `DYN`
+        est une bibliothèque partagée, ou un programme construit en code
+        indépendant de la position. `REL` est un fichier objet qui ne peut pas
+        encore s'exécuter.
+      - `Machine` est le processeur. Un programme construit pour un autre
+        processeur ne s'exécutera pas ici.
+      - `Entry point address` est l'endroit où le processeur commence l'exécution.
+        Pour un programme C, il ne s'agit pas de `main` lui-même, mais d'un petit
+        code d'initialisation qui appelle `main`.
+
+      ### `strings` : le texte lisible d'un fichier
+
+      ```
+      $ strings toy | head -n 30
+      /lib64/ld-linux-x86-64.so.2
+      sleep
+      puts
+      fflush
+      fopen
+      ...
+      strcmp
+      libc.so.6
+      ...
+      hello from the toy program
+      /tmp/toy-notes.txt
+      notes
+      open-sesame
+      the word matched
+      the word did not match
+      pid %d, waiting 30 seconds
+      ```
+
+      (Raccourci.) `strings` affiche chaque suite de quatre caractères imprimables
+      ou plus. Deux sortes de texte apparaissent : les **noms des fonctions de
+      bibliothèque** que le programme importe (`sleep`, `puts`, `fopen`, `strcmp`),
+      et le **texte saisi par le programmeur** (`hello from the toy program`,
+      `open-sesame`). La liste des fonctions résume déjà ce que le programme sait
+      faire : il ouvre des fichiers et compare des chaînes de caractères (strings).
+      Tout texte écrit littéralement dans le code source apparaît ici. Un secret que
+      le programme *construit pendant son exécution* n'y apparaît pas, et c'est
+      pourquoi les outils dynamiques sont nécessaires ensuite. Utiliser
+      `strings toy | grep word` pour filtrer, et `strings -n 8 toy` pour ne demander
+      que les suites plus longues.
+
+      ### `objdump -d -M intel` : les instructions
+
+      `objdump -d` **désassemble** le fichier : il retransforme les octets de code
+      machine en assembleur. `-M intel` choisit la syntaxe Intel. Voici le début de
+      `main` dans `toy` :
+
+      ```
+      $ objdump -d -M intel toy
+      0000000000401236 <main>:
+        401236:  f3 0f 1e fa          endbr64
+        40123a:  55                   push   rbp
+        40123b:  48 89 e5             mov    rbp,rsp
+        40123e:  48 83 ec 20          sub    rsp,0x20
+        401242:  89 7d ec             mov    DWORD PTR [rbp-0x14],edi
+        401245:  48 89 75 e0          mov    QWORD PTR [rbp-0x20],rsi
+        401249:  48 8d 05 b4 0d 00 00 lea    rax,[rip+0xdb4]   # 402004
+        ...
+        401268:  e8 b3 fe ff ff       call   401120 <fopen@plt>
+        ...
+        4012ae:  83 7d ec 01          cmp    DWORD PTR [rbp-0x14],0x1
+        4012b2:  7e 32                jle    4012e6 <main+0xb0>
+        ...
+        4012cc:  e8 2f fe ff ff       call   401100 <strcmp@plt>
+        4012d1:  85 c0                test   eax,eax
+        4012d3:  75 11                jne    4012e6 <main+0xb0>
+      ```
+
+      (Raccourci ; la sortie réelle compte 68 lignes pour `main`, et le séparateur
+      entre les colonnes est une tabulation.) Chaque ligne comporte trois colonnes :
+
+      1. L'**adresse** (`401268:`) où se trouve l'instruction en mémoire.
+      2. Les **octets** (`e8 b3 fe ff ff`), le code machine lui-même. Une
+         instruction fait entre 1 et 15 octets.
+      3. L'**instruction** (`call 401120 <fopen@plt>`) : l'opération d'abord, puis
+         les opérandes. En syntaxe Intel, la **destination vient en premier** :
+         `mov rbp,rsp` copie `rsp` dans `rbp`.
+
+      Points à remarquer :
+
+      - `<main>:` et `<fopen@plt>` sont des noms. `@plt` désigne un relais de saut
+        qui mène à une fonction de bibliothèque. Un `call` vers un nom en `@plt`
+        est un **appel de bibliothèque** (library call).
+      - `cmp DWORD PTR [rbp-0x14],0x1` suivi de `jle` correspond au
+        `if (argc > 1)` du C. `cmp` compare et `jle` saute si le résultat était
+        « inférieur ou égal ». Le `0x1` est une **valeur immédiate** (immediate) :
+        un nombre écrit directement dans l'instruction. Ce sont souvent ces nombres
+        que l'on cherche.
+      - `test eax,eax` puis `jne` correspond à la vérification `== 0` sur le
+        résultat de `strcmp`.
+      - `[rbp-0x14]` signifie « la mémoire à l'adresse `rbp` moins `0x14` » : une
+        variable locale sur la pile. `DWORD PTR` indique que quatre octets sont
+        lus, et `QWORD PTR` huit.
+      - `lea rax,[rip+0xdb4]   # 402004` charge une adresse, ici l'adresse du texte
+        `hello from the toy program` (le commentaire après `#` est la cible
+        calculée). Cela se vérifie : `strings -t x toy` affiche chaque texte avec
+        son décalage (offset) dans le fichier.
+
+      Le module sur l'assembleur parcourt ces instructions pas à pas. Pour l'instant, s'exercer à trouver `main`, à repérer les lignes `call` et
+      `cmp`, et à lire les valeurs immédiates.
+
+  - name: "Appels de bibliothèque et appels système : ltrace et strace (Library calls vs system calls: ltrace and strace)"
+    type: markdown
+    content: |
+      **Observer un programme qui s'exécute : appels de bibliothèque et appels
+      système.** Un programme demande de l'aide à deux endroits différents.
+
+      ```
+         your program (toy)
+              |
+              |  library call:  puts("hello"), strcmp(a, b), fopen(path, mode)
+              v
+         the C library (libc.so.6)    ordinary code that lives in a shared file
+              |
+              |  system call:   write(1, ...), openat(...), exit_group(0)
+              v
+         the kernel                   the only thing that can touch files,
+                                      the screen, the network, other processes
+      ```
+
+      - Un **appel de bibliothèque** (library call) est un appel à une fonction
+        d'une bibliothèque partagée, comme `strcmp` ou `puts`. C'est du code
+        ordinaire qui s'exécute à l'intérieur du processus.
+      - Un **appel système** (system call, syscall) est une requête du processus
+        adressée au noyau. Seul le noyau peut ouvrir des fichiers, écrire à
+        l'écran ou lancer des processus. Les fonctions de bibliothèque effectuent
+        les appels système à la place du programme : `puts` finit par appeler
+        `write`.
+
+      Deux outils montrent chacune de ces couches. `ltrace` affiche les appels de
+      bibliothèque. `strace` affiche les appels système. Tous deux affichent une
+      ligne par appel, sous la forme `name(arguments) = return value`.
+
+      ### `ltrace`
+
+      ```
+      $ ltrace ./toy open-sesame x
+      fopen("/tmp/toy-notes.txt", "w")                 = 0xf56a2a0
+      fwrite("notes\n", 1, 6, 0xf56a2a0)               = 6
+      puts("hello from the toy program")               = 27
+      strcmp("open-sesame", "open-sesame")             = 0
+      puts("the word matched")                         = 17
+      hello from the toy program
+      the word matched
+      +++ exited (status 0) +++
+      ```
+
+      (L'argument supplémentaire `x` fait sauter au programme jouet son attente de
+      30 secondes.) Lecture :
+
+      - `fopen("/tmp/toy-notes.txt", "w") = 0xf56a2a0` : le programme jouet a
+        ouvert un fichier en écriture. La valeur de retour est un pointeur (une
+        adresse) vers une structure que la bibliothèque tient à jour pour ce
+        fichier.
+      - `strcmp("open-sesame", "open-sesame") = 0` : les arguments sont les deux
+        chaînes comparées. `strcmp` renvoie `0` quand elles sont égales et un
+        nombre non nul quand elles diffèrent. **C'est la ligne la plus utile de
+        `ltrace`** : quand un programme compare une entrée à un secret, les deux
+        chaînes apparaissent dans la trace.
+      - `puts(...) = 27` : `puts` renvoie un nombre de caractères, les 26
+        caractères plus un saut de ligne.
+      - La sortie propre au programme jouet apparaît à la fin, et non dans l'ordre.
+        Quand la sortie va dans un fichier ou un tube (pipe), les programmes la
+        retiennent et l'écrivent à la fin de l'exécution. Dans un terminal, elle
+        serait entremêlée.
+
+      `ltrace -e strcmp ./toy ...` n'affiche que les appels à `strcmp`. Remarque :
+      un programme doté de privilèges spéciaux (un programme **setuid**, comme le
+      défi `ltrace-trace`) s'exécute sans eux lorsqu'il est tracé ; une exécution
+      tracée montre donc la comparaison, mais ne peut pas effectuer la partie
+      privilégiée.
+
+      ### `strace`
+
+      ```
+      $ strace ./toy open-sesame x > /dev/null
+      execve("./toy", ["./toy", "open-sesame", "x"], 0x7ffee8413f60 /* 10 vars */) = 0
+      brk(NULL)                               = 0x95af000
+      openat(AT_FDCWD, "/lib/x86_64-linux-gnu/libc.so.6", O_RDONLY|O_CLOEXEC) = 3
+      read(3, "\177ELF\2\1\1\3\0\0\0\0\0\0\0\0\3\0>\0\1\0\0\0\220\243\2\0\0\0\0\0"..., 832) = 832
+      mmap(NULL, 2170256, PROT_READ, MAP_PRIVATE|MAP_DENYWRITE, 3, 0) = 0x752475d95000
+      close(3)                                = 0
+      ...
+      openat(AT_FDCWD, "/tmp/toy-notes.txt", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 3
+      fstat(1, {st_mode=S_IFCHR|0666, st_rdev=makedev(0x1, 0x3), ...}) = 0
+      write(3, "notes\n", 6)                  = 6
+      write(1, "hello from the toy program\nthe w"..., 44) = 44
+      exit_group(0)                           = ?
+      +++ exited with 0 +++
+      ```
+
+      (Raccourci à partir de 40 lignes ; `strace` écrit sur stderr, c'est pourquoi
+      la sortie propre au programme est envoyée ici vers `/dev/null`.) Lecture :
+
+      - `execve(...)` : le tout premier appel système. Le noyau démarre le
+        programme.
+      - Les lignes allant du `openat` de `libc.so.6` jusqu'à `mmap` : le chargeur
+        ouvre la bibliothèque C, lit son en-tête (le `\177ELF` correspond aux
+        octets magiques rencontrés avec `readelf`) et la mappe en mémoire. C'est
+        ainsi que la bibliothèque se retrouve dans le listing `maps`. Le nombre
+        après `=` pour `openat` est le **descripteur de fichier** (3).
+      - `openat(..., "/tmp/toy-notes.txt", O_WRONLY|O_CREAT|O_TRUNC, ...) = 3` est
+        l'appel système situé sous le `fopen` de la bibliothèque. La valeur de
+        retour, 3, est le descripteur de fichier du listing `fd` vu plus haut.
+        Ensuite, `write(3, "notes\n", 6)` y écrit 6 octets.
+      - `write(1, "hello ...", 44) = 44` : les deux appels à `puts` sont devenus un
+        seul `write` de 44 octets vers le fd 1 (27 + 17 caractères, sauts de ligne
+        compris). Un appel système coûte plus cher qu'un appel de bibliothèque, la
+        bibliothèque regroupe donc les sorties.
+      - Un retour de `-1` accompagné d'un nom comme `ENOENT` (visible dans la
+        sortie complète pour `access("/etc/ld.so.preload", ...)`) signifie que
+        l'appel a échoué et en donne la raison.
+
+      **Lequel utiliser, et quand :** utiliser `ltrace` pour voir *ce que le
+      programme pense être en train de faire* (quelles chaînes il compare, quelles
+      fonctions il appelle). Utiliser `strace` pour voir *ce qu'il demande au
+      système de faire* (quels fichiers il ouvre, où il écrit). Si le fichier est
+      lié statiquement ou si le binaire ne contient plus d'appels de bibliothèque,
+      `ltrace` montre peu de choses et `strace` fonctionne toujours.
+
+  - name: "Glossaire, erreurs fréquentes, pour aller plus loin (Glossary, common mistakes, where to go next)"
+    type: markdown
+    content: |
+      **Glossaire, erreurs fréquentes et pour aller plus loin.**
+
+      ### Glossaire
+
+      - **Adresse** (address) : le numéro d'un octet dans la mémoire d'un
+        processus. Écrite en hexadécimal.
+      - **Mappage anonyme** (anonymous mapping) : mémoire qui ne s'appuie sur aucun
+        fichier. Apparaît comme une ligne de `maps` sans nom.
+      - **Argument** : une valeur passée à un programme ou à une fonction.
+      - **Assembleur** (assembly) : la forme textuelle lisible des instructions
+        machine.
+      - **Démon** (daemon) : un programme qui continue de s'exécuter en
+        arrière-plan.
+      - **Désassembleur** (disassembler) : un outil qui retransforme le code
+        machine en assembleur. `objdump -d` en est un.
+      - **ELF** : le format de fichier des programmes et bibliothèques Linux.
+      - **Variable d'environnement** (environment variable) : une valeur nommée
+        qu'un programme peut lire à son démarrage. `NAME=value command` en définit
+        une pour une seule commande.
+      - **Descripteur de fichier (fd)** (file descriptor) : un petit nombre qu'un
+        processus utilise pour désigner un fichier ouvert. 0, 1, 2 sont l'entrée
+        standard, la sortie standard et la sortie d'erreur.
+      - **En-tête (en-tête ELF)** (header) : la table située au début d'un fichier
+        ELF, qui décrit de quel type de fichier il s'agit.
+      - **Hexadécimal** (hex) : nombres en base 16. Chiffres `0-9` puis `a-f`. Un
+        `0x` placé devant le signale.
+      - **Valeur immédiate** (immediate) : un nombre écrit directement dans une
+        instruction.
+      - **Noyau** (kernel) : le cœur du système d'exploitation. Lui seul peut
+        toucher au matériel et aux autres processus.
+      - **Bibliothèque** (library) : une collection partagée de fonctions. Sous
+        Linux, `libc` fournit `printf`, `puts`, `strcmp` et d'autres.
+      - **Appel de bibliothèque** (library call) : un appel à une fonction de
+        bibliothèque. `ltrace` les affiche.
+      - **Mappage** (mapping) : une plage d'adresses que possède un processus, avec
+        des permissions.
+      - **Parent / enfant** (parent / child) : le processus qui en a lancé un
+        autre, et celui qu'il a lancé.
+      - **Permissions** : `r` lecture, `w` écriture, `x` exécution, `p` privé.
+      - **PID / PPID** : identifiant de processus, et identifiant de processus du
+        parent.
+      - **Processus** (process) : un programme pendant qu'il s'exécute.
+      - **`/proc`** : pseudo-dossiers fournis par le noyau, qui décrivent les
+        processus en cours d'exécution.
+      - **Statique / dynamique** (static / dynamic) : examiner un fichier sur le
+        disque sans l'exécuter, ou l'observer pendant qu'il s'exécute.
+      - **Dépouillé de ses symboles** (stripped) : un fichier ELF dont les noms de
+        fonctions ont été retirés.
+      - **Lien symbolique** (symbolic link) : un fichier qui pointe vers un autre
+        chemin.
+      - **Appel système (syscall)** (system call) : une requête d'un processus
+        adressée au noyau. `strace` les affiche.
+
+      ### Erreurs fréquentes
+
+      1. **Regarder le mauvais processus.** `cat /proc/self/maps` et
+         `ls /proc/self/fd` décrivent la commande qui vient d'être saisie. Utiliser
+         le PID du programme visé.
+      2. **Utiliser un ancien PID.** Chaque redémarrage donne un nouveau PID et de
+         nouvelles adresses. Les relire à chaque fois. Si `/proc/<pid>` répond
+         « No such file or directory », le processus s'est déjà terminé.
+      3. **Attendre de `strings` qu'il trouve tout.** `strings` ne trouve que le texte stocké en entier
+         dans le fichier. Le texte qu'un programme construit à l'exécution
+         n'apparaîtra pas. Essayer ensuite `ltrace`.
+      4. **Copier une partie seulement d'une chaîne.** Les lignes de `strings`
+         peuvent comporter au début ou à la fin des caractères qu'il faut
+         conserver. Copier la ligne entière, et utiliser des guillemets simples
+         dans le shell pour que les caractères spéciaux soient transmis tels quels.
+      5. **Lire le mauvais `cmp`.** Une fonction comporte en général plusieurs
+         comparaisons ; beaucoup vérifient seulement qu'une opération a réussi.
+         Suivre celle qui utilise l'entrée fournie.
+      6. **Mélanger les syntaxes Intel et AT&T.** Passer `-M intel`. Sans cette
+         option, `objdump` écrit les opérandes dans l'ordre inverse.
+      7. **Oublier que `ps` s'affiche aussi lui-même.** Le listing inclut le `ps`
+         (ou le `grep`) qui vient d'être lancé. Filtrer par PPID ou par nom.
+      8. **Se fier aux noms de fichiers.** `file` et `readelf -h` lisent le
+         *contenu*. Un fichier nommé `program.exe` ou `a.out` peut être n'importe
+         quoi.
+      9. **Confusion avec l'hexadécimal.** `0x10` vaut 16 en décimal, pas 10. Python
+         sait convertir : `python3 -c "print(0x10)"`.
+
+      ### Pour aller plus loin
+
+      - `man ltrace`, `man strace`, `man proc`, `man readelf` : les pages de manuel
+        présentes sur la machine. `man 5 proc` explique chaque fichier de `/proc`.
+      - Les dojos d'introduction de [pwn.college](https://pwn.college) sont
+        gratuits et couvrent le même terrain plus en profondeur.
+      - `strace` et `ltrace` sont les moyens les plus rapides d'apprendre ce que
+        fait un programme inconnu ; les utiliser donc sur des programmes écrits par
+        d'autres, comme `ls` ou `cat`.
