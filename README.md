@@ -2,6 +2,8 @@
 
 Traduction française du dojo communautaire [Intro to Reverse Engineering & Binary Exploitation](https://pwn.college/intro-re-pwn~5933fc84/) de [pwn.college](https://pwn.college), un entraînement pour débutants à la lecture de programmes Linux et aux bogues mémoire simples.
 
+**Dojo en ligne :** <https://pwn.college/intro-re-pwn-fr~45633f88/>
+
 Ce dépôt ne contient ni les programmes des défis, ni leurs vérifications : chaque défi est importé du dojo d'origine `intro-re-pwn~5933fc84`, avec le même environnement et les mêmes flags. Seuls les textes affichés par pwn.college sont traduits : noms et descriptions du dojo, des modules et des défis, leçons des modules.
 
 ## Source et crédits
@@ -29,7 +31,7 @@ Ce dépôt ne contient ni les programmes des défis, ni leurs vérifications : 
 4. Renseigner le dépôt au format `propriétaire/dépôt` et valider. Un compte non administrateur peut créer un dojo par jour.
 5. Après un push, utiliser le bouton **Update** de la page d'administration du dojo.
 
-Le dojo est déclaré `type: public` : il apparaît dans la liste des dojos communautaires. Son adresse contient un suffixe attribué par pwn.college à la création (`intro-re-pwn-fr~xxxxxxxx`).
+Le dojo est déclaré `type: public` : il apparaît dans la liste des dojos communautaires. Son adresse contient un suffixe attribué par pwn.college à la création (ici `intro-re-pwn-fr~45633f88`).
 
 ## Contrôles
 
